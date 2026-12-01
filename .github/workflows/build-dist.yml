@@ -1,0 +1,73 @@
+name: Build and Deploy Theme to dist Branch
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deploy-dist
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install --no-package-lock
+
+      - name: Build static theme bundle
+        env:
+          API_BASE: ${{ secrets.API_BASE }}
+          TITLE: ${{ secrets.TITLE }}
+          BACKGROUND_IMAGE: ${{ secrets.BACKGROUND_IMAGE }}
+          CSP_API: ${{ secrets.CSP_API }}
+          CSP_STATIC: ${{ secrets.CSP_STATIC }}
+        run: npm run build:github-page
+
+      - name: Verify build output structure
+        run: |
+          test -f dist/index.html
+          test -d dist/assets
+          test -z "$(find dist -mindepth 1 -maxdepth 1 ! -name index.html ! -name assets -print -quit)"
+
+      - name: Append build commit to dist branch (preserve history)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          publish_dir="$(mktemp -d)"
+          worktree="$publish_dir/worktree"
+          message_file="$publish_dir/source-message"
+          git log -1 --format=%B > "$message_file"
+
+          if git ls-remote --exit-code --heads origin refs/heads/dist >/dev/null; then
+            git fetch --no-tags origin refs/heads/dist:refs/remotes/origin/dist
+            git worktree add --detach "$worktree" refs/remotes/origin/dist
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then exit "$status"; fi
+            git worktree add --detach "$worktree" HEAD
+            git -C "$worktree" checkout --orphan dist
+          fi
+
+          git -C "$worktree" rm -rf --ignore-unmatch -- .
+          cp -r dist/index.html dist/assets "$worktree/"
+          git -C "$worktree" add -A
+          git -C "$worktree" commit --allow-empty --cleanup=verbatim -F "$message_file"
+          git -C "$worktree" push origin HEAD:refs/heads/dist
