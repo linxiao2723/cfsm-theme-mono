@@ -2,8 +2,11 @@
   <article
     ref="cardEl"
     class="card"
-    :class="{ 'is-offline': !online && reported }"
+    :class="{ 'is-offline': !online && reported, 'is-compact': compact }"
+    tabindex="0"
     @click="$emit('select', displayServer)"
+    @keydown.enter.prevent="$emit('select', displayServer)"
+    @keydown.space.prevent="$emit('select', displayServer)"
   >
     <!-- Header -->
     <div class="card-head">
@@ -51,30 +54,34 @@
       {{ lang === 'zh' ? '等待节点首次上报指标...' : 'Waiting for first agent report...' }}
     </div>
 
-    <!-- 2x2 Metrics Grid -->
+    <!-- 2x2 Metrics Grid (keep direct MeterBar children so .meter-block:nth-child(n) stays stable) -->
     <template v-else>
-      <div class="card-metrics-wrap" :class="{ blurred: !online }">
-        <div class="metrics-2x2">
+      <div class="card-metrics-wrap" :class="{ blurred: !online && blurOfflineCards }">
+        <div class="metrics-2x2 metrics-well">
           <MeterBar
             :label="`CPU${cpuCores ? ` ${cpuCores}${lang === 'zh' ? '核' : 'C'}` : ''}`"
             :value="toNum(displayServer.cpu, 0)"
             :sub="displayServer.load_avg || '0.00 0.00 0.00'"
+            :compact="compact"
           />
           <MeterBar
             :label="lang === 'zh' ? '内存' : 'RAM'"
             :value="ramPct"
             :sub="`${formatMB(displayServer.ram_used)} / ${formatMB(displayServer.ram_total)}`"
+            :compact="compact"
           />
           <MeterBar
             :label="lang === 'zh' ? '硬盘' : 'Disk'"
             :value="diskPct"
             :sub="`${formatMB(displayServer.disk_used)} / ${formatMB(displayServer.disk_total)}`"
+            :compact="compact"
           />
           <MeterBar
             :label="trafficMetric.label"
             :value="trafficMetric.pct"
             :placeholder="trafficMetric.placeholder"
             :sub="trafficMetric.sub"
+            :compact="compact"
           />
         </div>
 
@@ -94,7 +101,7 @@
 
       <!-- Bottom Network Bar -->
       <div class="net-bar tnum">
-        <div class="net-group">
+        <div class="net-group live-net">
           <span>↓ {{ formatSpeed(online ? displayServer.net_in_speed : 0) }}</span>
           <span>↑ {{ formatSpeed(online ? displayServer.net_out_speed : 0) }}</span>
         </div>
@@ -133,6 +140,8 @@ const props = defineProps({
   sysConfig: { type: Object, required: true },
   showThreeNetOnCard: { type: Boolean, default: true },
   showPriceAndExpiry: { type: Boolean, default: true },
+  blurOfflineCards: { type: Boolean, default: true },
+  compact: { type: Boolean, default: false },
   now: { type: Number, default: 0 },
   lang: { type: String, default: 'zh' }
 })
@@ -328,10 +337,12 @@ const threeNetItems = computed(() => {
   object-fit: cover;
   border-radius: 2px;
   flex-shrink: 0;
+  box-shadow: 0 0 0 1px var(--border);
 }
 .card-name {
   font-size: 14px;
   font-weight: 600;
+  letter-spacing: -0.015em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -343,6 +354,7 @@ const threeNetItems = computed(() => {
 }
 .status-pill {
   flex-shrink: 0;
+  background: var(--surface-subtle);
 }
 .card-sub-row {
   display: flex;
@@ -351,6 +363,7 @@ const threeNetItems = computed(() => {
   gap: 8px;
   font-size: 11.5px;
   color: var(--muted-foreground);
+  margin-top: -2px;
 }
 .os-wrap {
   display: flex;
@@ -380,13 +393,26 @@ const threeNetItems = computed(() => {
   color: var(--muted-foreground);
   border: 1px dashed var(--border);
   border-radius: calc(var(--radius) - 2px);
+  background: var(--surface-subtle);
+}
+.metrics-well {
+  padding: 10px;
+  border-radius: calc(var(--radius) - 2px);
+  background: var(--surface-subtle);
+  border: 1px solid color-mix(in oklch, var(--border) 65%, transparent);
+}
+.card.is-compact .metrics-well {
+  padding: 8px;
+  gap: 7px 10px;
 }
 .ping-strip {
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--border);
+  margin-top: 9px;
+  padding: 7px 9px;
+  border-radius: calc(var(--radius) - 3px);
+  border: 1px dashed var(--border);
+  background: color-mix(in oklch, var(--surface-subtle) 60%, transparent);
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(60px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(56px, 1fr));
   gap: 6px;
   font-size: 11px;
 }
@@ -424,7 +450,12 @@ const threeNetItems = computed(() => {
   align-items: center;
   gap: 8px;
 }
+.net-group.live-net {
+  font-weight: 550;
+  color: var(--foreground);
+}
 .net-group.muted {
   color: var(--muted-foreground);
+  font-size: 11px;
 }
 </style>

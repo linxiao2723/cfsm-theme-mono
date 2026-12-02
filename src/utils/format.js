@@ -60,6 +60,22 @@ export function formatMB(mb) {
   return `${Math.round(v)} MB`
 }
 
+export function formatCompactNumber(val) {
+  const n = typeof val === 'string' && val.trim() ? Number(val) : val
+  if (!Number.isFinite(n)) return '-'
+  const magnitude = Math.abs(n)
+  if (magnitude >= 1e9) return `${(n / 1e9).toFixed(1)}B`
+  if (magnitude < 1e3) return String(Number(n.toFixed(1)))
+
+  const isMillions = magnitude >= 1e6
+  const divisor = isMillions ? 1e6 : 1e3
+  const rounded = (n / divisor).toFixed(1)
+  if (Math.abs(Number(rounded)) >= 1000) {
+    return `${(n / (divisor * 1000)).toFixed(1)}${isMillions ? 'B' : 'M'}`
+  }
+  return `${rounded}${isMillions ? 'M' : 'K'}`
+}
+
 export function formatUptime(bootTime, lang = 'zh') {
   const bootMs = typeof bootTime === 'string' && Number.isNaN(Number(bootTime))
     ? Date.parse(bootTime)
@@ -195,6 +211,25 @@ export function getTrafficUsageBytes(server) {
   }
 }
 
+export function formatTrafficCalcType(calcType, lang = 'zh') {
+  const mode = typeof calcType === 'string' ? calcType.trim().toLowerCase() : ''
+  const zh = lang === 'zh'
+  switch (mode) {
+    case 'dl':
+    case 'in':
+      return zh ? '仅下载' : 'Inbound'
+    case 'ul':
+    case 'out':
+      return zh ? '仅上传' : 'Outbound'
+    case 'max':
+      return zh ? '单向取大' : 'Max Dir'
+    case 'min':
+      return zh ? '单向取小' : 'Min Dir'
+    default:
+      return zh ? '双向总计' : 'Total'
+  }
+}
+
 /**
  * 3-state Ping / Loss formatter:
  * false / undefined -> null (hidden, not configured)
@@ -213,6 +248,12 @@ export function parseProbeMetric(val, unit = 'ms', lang = 'zh') {
     return { state: 'ok', value: n, text: `${n % 1 === 0 ? n : n.toFixed(1)}%` }
   }
   return { state: 'ok', value: n, text: `${Math.round(n)} ms` }
+}
+
+export function parseServerTags(tags) {
+  const items = typeof tags === 'string' ? tags.split(',') : tags
+  if (!Array.isArray(items)) return []
+  return [...new Set(items.map((tag) => typeof tag === 'string' ? tag.trim() : '').filter(Boolean))]
 }
 
 export function getCountryCode(server) {
@@ -268,4 +309,41 @@ export function getPingChannels(cfg, server) {
     { key: 'node_4', pingKey: 'ping_node_4', lossKey: 'loss_node_4', label: cfg?.node_4_name || server?.node_4_name || 'Node 4' }
   ]
   return list
+}
+
+const VERSION_PATTERN = /^v?(\d+(?:\.\d+)*)(?:(?:\s+|[.-])?(alpha|beta|rc)(?:(?:\s+|[.-])?(\d+(?:\.\d+)*))?)?(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?$/i
+const VERSION_STAGES = ['alpha', 'beta', 'rc', '']
+
+function parseVersion(value) {
+  if (typeof value !== 'string') return null
+  const match = VERSION_PATTERN.exec(value.trim())
+  if (!match) return null
+  const [, core, stage = '', revision] = match
+  return {
+    core: core.split('.').map(BigInt),
+    stage: VERSION_STAGES.indexOf(stage.toLowerCase()),
+    revision: revision ? revision.split('.').map(BigInt) : []
+  }
+}
+
+function compareVersionParts(left, right, missing = 0n) {
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const a = left[i] ?? missing
+    const b = right[i] ?? missing
+    if (a < b) return -1
+    if (a > b) return 1
+  }
+  return 0
+}
+
+export function isNewerVersion(latest, current) {
+  if (latest === current) return false
+  const next = parseVersion(latest)
+  const installed = parseVersion(current)
+  if (!next || !installed) return false
+
+  const coreOrder = compareVersionParts(next.core, installed.core)
+  if (coreOrder !== 0) return coreOrder > 0
+  if (next.stage !== installed.stage) return next.stage > installed.stage
+  return compareVersionParts(next.revision, installed.revision, -1n) > 0
 }

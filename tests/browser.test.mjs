@@ -98,6 +98,16 @@ async function build(t, script, apiBase = '') {
   return dist
 }
 
+async function buildChartFixture(t) {
+  const [{ build: viteBuild }, { default: vue }] = await Promise.all([import('vite'), import('@vitejs/plugin-vue')])
+  const temp = await mkdtemp(join(tmpdir(), 'cfsm-chart-'))
+  t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 70 }))
+  const outDir = join(temp, 'dist')
+  await viteBuild({ configFile: false, root: join(root, 'tests', 'fixtures'), plugins: [vue()],
+    logLevel: 'error', build: { outDir } })
+  return outDir
+}
+
 async function opened(t, browser, site, options, ...extraSites) {
   const firstException = browser.exceptions.length
   t.after(() => traceRequests(t, t.name, site, ...extraSites))
@@ -120,6 +130,12 @@ async function detail(browser, site) {
   await browser.click('article.card')
   await dom(browser, 'h1', 'QA Edge')
   await until(() => site.sessions.find(({ entry }) => entry.query.subscribe === 'edge-1'), 'detail WS')
+}
+
+async function chartPanel(browser, title) {
+  const index = await browser.wait(`[...document.querySelectorAll('.charts-grid > .chart-panel')].findIndex(
+    panel => panel.querySelector('.chart-title')?.textContent.trim() === ${JSON.stringify(title)}) + 1`, title)
+  return `.charts-grid > .chart-panel:nth-child(${index})`
 }
 
 async function challenge(browser, count, expectedCache = null, siteKey = 'qa-site-key') {
@@ -356,7 +372,8 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
       ['/api/history/all', 200, null, 'qa-verified-1'], ['/api/theme_options', 200, null, 'qa-verified-1']
     ])
     assert.deepEqual(http(site).find(({ method }) => method === 'POST').body, { theme_options: {
-      viewMode: 'grid', gridColumns: 3, showSummary: true, showThreeNetOnCard: true, showPriceAndExpiry: true
+      viewMode: 'grid', gridColumns: 3, showSummary: true, showThreeNetOnCard: true, showPriceAndExpiry: true,
+      cardDensity: 'comfortable', blurOfflineCards: true, chartShowStats: true, chartAreaFill: true
     } })
     assert.deepEqual(ws(site).map(({ status, query, cookie }) => [status, query, cookie]), [
       [101, { subscribe: 'all' }, true], [101, { subscribe: 'edge-1' }, true]
@@ -429,6 +446,79 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     assert.deepEqual(await browser.run('window.qaChallenges'), ['qa-site-key', 'qa-site-key'])
   })
 
+  for (const login of [true, false]) {
+    await t.test(`Workers and Agent upgrade pills are ${login ? 'visible when signed in' : 'absent for visitors'}`, async (t) => {
+      const site = await mockSite(t, {
+        assets, node: makeNode({ agent_version: '1.3.2' }),
+        config: { version: '2.7.12 Beta', last_workers_version: '2.7.12', last_agent_version: 'v1.3.3' }
+      })
+      await opened(t, browser, site, { login, hash: '#/server/edge-1' })
+      await dom(browser, 'h1', 'QA Edge')
+      await dom(browser, '.header-actions a[href="/admin#/admin"]', login ? 'Admin' : 'Sign In')
+      const worker = 'footer .update-pill'
+      const agent = '.detail-hero .agent-update-pill'
+      assert.equal(await browser.run('document.querySelector("footer a").title'), 'CF-Server-Monitor 2.7.12 Beta')
+      assert.equal(await browser.run(`Array.from(document.querySelectorAll('.hero-badges .pill'), el =>
+        el.textContent.trim()).includes('Agent 1.3.2')`), true)
+      if (login) {
+        await dom(browser, worker, 'Update 2.7.12')
+        await dom(browser, agent, 'Update v1.3.3')
+      } else {
+        assert.equal(await browser.run(`document.querySelectorAll('${worker}, ${agent}').length`), 0)
+      }
+    })
+  }
+
+  await t.test('display and chart settings apply immediately and reload from the saved server defaults', async (t) => {
+    const node = makeNode({ report_timestamp: Date.now() - 360000 })
+    const site = await mockSite(t, { assets, node, hiddenNode: null })
+    await opened(t, browser, site, { login: true })
+    await dashboard(browser, site)
+    const card = 'article.card'
+    const cardAppearance = () => browser.run(`(() => {
+      const card = document.querySelector('${card}');
+      const metrics = card.querySelector('.card-metrics-wrap');
+      return [card.classList.contains('is-compact'), card.classList.contains('is-offline'),
+        metrics.classList.contains('blurred'), getComputedStyle(metrics).filter];
+    })()`)
+    const original = await cardAppearance()
+    assert.deepEqual(original.slice(0, 3), [false, true, true])
+    assert.match(original[3], /blur\(/)
+
+    await browser.click('button[title="Theme Settings"]')
+    await browser.click('.modal-box .opt-row button', 'Compact')
+    for (const label of ['Blur Offline Metrics', 'Show Chart Min / Avg / Max', 'Chart Area Fill']) {
+      assert.deepEqual(await browser.run(`(() => {
+        const row = [...document.querySelectorAll('.modal-box label.opt-row')]
+          .find(el => el.firstElementChild.textContent.trim() === ${JSON.stringify(label)});
+        const input = row.querySelector('input');
+        const before = input.checked; input.click(); return [before, input.checked];
+      })()`), [true, false], label)
+    }
+    await browser.click('.modal-box button', 'Save to Server')
+    await dom(browser, '.modal-box .status-msg', 'Saved to server theme_options.')
+    const post = http(site).filter(({ method }) => method === 'POST')
+    assert.deepEqual(post.map(({ path, status, authorization, body }) => [path, status, authorization, body]), [
+      ['/api/theme_options', 200, bearer, { theme_options: {
+        viewMode: 'grid', gridColumns: 4, showSummary: true, showThreeNetOnCard: true, showPriceAndExpiry: true,
+        cardDensity: 'compact', blurOfflineCards: false, chartShowStats: false, chartAreaFill: false
+      } }]
+    ])
+    assert.deepEqual(await cardAppearance(), [true, true, false, 'none'])
+
+    const pageTime = await browser.run('performance.timeOrigin')
+    await browser.run('localStorage.removeItem("cfsm_mono_theme_options")')
+    await browser.send('Page.reload', { ignoreCache: true })
+    await browser.wait(`performance.timeOrigin !== ${pageTime} && !!document.querySelector('article.card.is-compact')`,
+      'reloaded dashboard uses server-saved compact density')
+    assert.deepEqual(await cardAppearance(), [true, true, false, 'none'])
+    await browser.click(card)
+    const cpuChart = await chartPanel(browser, 'CPU & Memory History')
+    assert.ok(await browser.run(`document.querySelectorAll('${cpuChart} .chart-svg polyline').length > 0`))
+    assert.equal(await browser.run(`document.querySelectorAll('${cpuChart} .chart-stats, ${cpuChart} .chart-svg path[fill^="url("]').length`), 0,
+      'chart keeps its lines but not its stats or gradient fill')
+  })
+
   await t.test('card runtime switches and detail charts preserve disabled, timeout and measured zero', async (t) => {
     const site = await mockSite(t, {
       assets, config: { show_tf: false, show_three_net_details: false },
@@ -496,6 +586,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     assert.equal(await browser.run(`Array.from(document.querySelectorAll('th'), el => el.textContent.trim()).includes('Traffic')`), false)
     await browser.click('button', 'Cards')
     await detail(browser, site)
+    assert.equal(await browser.run('!!document.querySelector(".traffic-breakdown")'), false, 'show_tf false also hides monthly quota on detail')
     const point = await browser.run(`(() => {
       const panel = [...document.querySelectorAll('.chart-panel')].find(el => el.textContent.includes('Latency History'));
       const stage = panel?.querySelector('.chart-stage');
@@ -514,11 +605,189 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await browser.wait('!document.querySelector(".chart-tooltip")', 'tooltip dismissed on mouseleave')
   })
 
+  await t.test('chart uses HTML axis ticks, adaptive speed units, long dates and interactive series statistics', async (t) => {
+    const mib = 1024 ** 2
+    const history = [2, 4, 6].map((speed, i) => ({
+      timestamp: Date.UTC(2026, 0, 3, i * 11), net_in_speed: speed * mib, net_out_speed: (i + 1) * 512 * 1024
+    }))
+    const midnightHistory = [9e15, Date.UTC(2026, 0, 3, 23, 40), Date.UTC(2026, 0, 4, 0, 10)]
+      .map((timestamp, i) => ({ ...history[i], timestamp }))
+    const site = await mockSite(t, { assets, route({ entry, json }) {
+      if (entry.path !== '/api/history/all' || !['24', '1'].includes(entry.query.hours)) return false
+      json(200, { data: { history: entry.query.hours === '24' ? history : midnightHistory } })
+      return true
+    } })
+    await browser.send('Emulation.setTimezoneOverride', { timezoneId: 'UTC' })
+    t.after(() => browser.send('Emulation.setTimezoneOverride', { timezoneId: '' }))
+    await opened(t, browser, site, { hash: '#/server/edge-1' })
+    await dom(browser, 'h1', 'QA Edge')
+    await browser.click('.range-scroll .filter-pill', '24h')
+    const panel = await chartPanel(browser, 'Network Speed History')
+    await browser.wait(`document.querySelectorAll('${panel} .chart-svg polyline').length === 2`, 'both long-range series')
+    const chart = await browser.run(`(() => {
+      const panel = document.querySelector('${panel}');
+      const axis = panel.querySelector('.y-axis-col');
+      return {
+        htmlAxis: axis instanceof HTMLElement,
+        ticks: [...axis.querySelectorAll('.y-tick')].map(el => el.textContent.trim()),
+        svgText: panel.querySelectorAll('svg text').length,
+        dates: [...panel.querySelectorAll('.chart-x-axis span')].map(el => el.textContent.trim()),
+        marks: [...panel.querySelectorAll('.stat-item:first-child .stat-vals > span')].map(el => el.textContent.trim()),
+        filled: !!panel.querySelector('.chart-svg path[fill^="url("]')
+      };
+    })()`)
+    assert.equal(chart.htmlAxis, true)
+    assert.ok(chart.ticks.some((tick) => tick.endsWith('MB/s')))
+    assert.equal(chart.svgText, 0)
+    assert.ok(new Set(chart.dates).size >= 2)
+    assert.ok(chart.dates.every((date) => /^\d{2}-\d{2} \d{2}:\d{2}$/.test(date)), chart.dates.join(', '))
+    assert.deepEqual(chart.marks, ['Min 2.0 MB/s', 'Avg 4.0 MB/s', 'Max 6.0 MB/s'])
+    assert.equal(chart.filled, true)
+
+    const legend = `${panel} .legend-item:first-child`
+    await browser.click(legend)
+    assert.equal(await browser.run(`document.querySelector('${legend}').getAttribute('aria-pressed')`), 'false')
+    assert.equal(await browser.run(`document.querySelectorAll('${panel} .chart-svg polyline').length`), 1)
+    await dom(browser, `${panel} .stat-item .stat-label`, 'TX')
+    await browser.click(legend)
+    assert.equal(await browser.run(`document.querySelector('${legend}').getAttribute('aria-pressed')`), 'true')
+    assert.equal(await browser.run(`document.querySelectorAll('${panel} .chart-svg polyline, ${panel} .stat-item').length`), 4)
+
+    await browser.click('.range-scroll .filter-pill', '1h')
+    const axisTicks = `${panel} .chart-x-axis span`
+    await dom(browser, `${axisTicks}:first-child`, '01-03 23:40')
+    const midnightTicks = await browser.run(`Array.from(document.querySelectorAll('${axisTicks}'), el =>
+      ({ label: el.textContent.trim(), left: parseFloat(el.style.left) }))`)
+    assert.deepEqual(midnightTicks.map(({ label }) => label), ['01-03 23:40', '01-04 00:10'],
+      'the out-of-range timestamp does not render a tick or NaN label')
+    assert.ok(Math.abs(midnightTicks[0].left - 50) < 1, 'the missing first timestamp does not shift the middle tick')
+    assert.deepEqual(http(site).filter(({ path }) => path === '/api/history/all').map(({ query }) => query.hours), ['0.167', '24', '1'])
+  })
+
+  await t.test('LineChart sorts timestamps with their values and uses shared coordinates for unequal series lengths', async (t) => {
+    const site = await mockSite(t, { assets: await buildChartFixture(t) })
+    await browser.send('Emulation.setTimezoneOverride', { timezoneId: 'UTC' })
+    t.after(() => browser.send('Emulation.setTimezoneOverride', { timezoneId: '' }))
+    await opened(t, browser, site)
+    await browser.wait('!!document.querySelector("#mixed .chart-svg polyline")', 'chart fixture mounted')
+    const chart = await browser.run(`(() => {
+      const ticks = id => Array.from(document.querySelectorAll('#' + id + ' .chart-x-axis span'), el => el.textContent);
+      const points = Array.from(document.querySelectorAll('#mixed polyline'), el =>
+        el.getAttribute('points').split(' ').map(pair => pair.split(',').map(Number)));
+      return { mixed: ticks('mixed'), one: ticks('one'), two: ticks('two'), sameMinute: ticks('same-minute'), points };
+    })()`)
+    assert.deepEqual(chart.mixed, ['12:00', '12:10', '12:20'])
+    assert.deepEqual(chart.one, ['12:00'])
+    assert.deepEqual(chart.two, ['12:00', '12:10'])
+    assert.deepEqual(chart.sameMinute, ['12:00'], 'two samples in the same minute must not duplicate the label')
+    const [full, start, end] = chart.points
+    assert.deepEqual(chart.points.map((line) => line.length), [3, 1, 1], 'missing middle sample splits the shorter series')
+    assert.ok(full[0][0] < full[1][0] && full[1][0] < full[2][0])
+    assert.ok(full[0][1] > full[1][1] && full[1][1] > full[2][1])
+    assert.deepEqual([start[0][0], end[0][0]], [full[0][0], full[2][0]], 'both series use the same X positions')
+
+    await browser.run('document.querySelector("#mixed .chart-stage").focus()')
+    for (const [key, time, values] of [
+      ['Home', '01-03 12:00:00', ['20%', '40%']],
+      ['ArrowRight', '01-03 12:10:00', ['50%']],
+      ['End', '01-03 12:20:00', ['80%', '60%']]
+    ]) {
+      await browser.send('Input.dispatchKeyEvent', { type: 'keyDown', key })
+      await browser.send('Input.dispatchKeyEvent', { type: 'keyUp', key })
+      await dom(browser, '#mixed .tooltip-time', time)
+      assert.deepEqual(await browser.run(`Array.from(document.querySelectorAll('#mixed .tooltip-val'), el => el.textContent.trim())`), values)
+      assert.equal(await browser.run('document.querySelectorAll("#mixed .hover-dot").length'), values.length)
+    }
+  })
+
+  await t.test('detail renders quota, named three-state probes, tags, six disk metrics and GPU history', async (t) => {
+    const gib = 1024 ** 3
+    const mib = 1024 ** 2
+    const disk = { read_bps: 2 * mib, write_bps: 4 * mib, read_iops: 1500, write_iops: 600, await_ms: 2.5, util: 63 }
+    const node = makeNode({
+      traffic_limit: '4GB', net_rx_monthly: gib, net_tx_monthly: 2 * gib, traffic_calc_type: 'max', reset_day: '17',
+      tags: ' edge, gpu , edge,  ', ping_node_1: 0, loss_node_1: 0,
+      ping_bd: false, loss_bd: 12,
+      gpu_info: [null, { id: 0, name: 'QA GPU', info: null }, { id: 1, name: 'Idle GPU', info: 0 }],
+      disk
+    })
+    const history = [1, 2].map((i) => ({
+      timestamp: Date.now() - (3 - i) * 60000,
+      disk: Object.fromEntries(Object.entries(disk).map(([key, value]) => [key, value / i])),
+      gpu_info: JSON.stringify([{ id: 0, name: 'QA GPU', info: 20 * i }])
+    }))
+    const site = await mockSite(t, {
+      assets, node, history,
+      runtime: { show_tf: true, custom_ct_name: 'Timeout ISP', custom_cu_name: 'Zero ISP',
+        custom_cm_name: 'Disabled ISP', custom_bd_name: 'Loss Only', node_1_name: 'QA Custom Probe' }
+    })
+    await opened(t, browser, site, { hash: '#/server/edge-1' })
+    await dom(browser, 'h1', 'QA Edge')
+    const output = await browser.run(`(() => {
+      const monthly = document.querySelector('.traffic-breakdown').closest('section');
+      const texts = (scope, selector) => [...scope.querySelectorAll(selector)].map(el => el.textContent.trim());
+      const gpu = [...document.querySelectorAll('section.section-block')]
+        .find(el => el.querySelector('.section-title')?.textContent.trim() === 'GPU');
+      const lossOnly = [...document.querySelectorAll('.probe-card')]
+        .find(el => el.querySelector('.probe-label').textContent === 'Loss Only');
+      return {
+        quota: texts(monthly, '.section-title, .section-title-group .pill, .meter-val, .meter-sub'),
+        tags: texts(document, '.hero-identity .tag-pill'),
+        probes: [...document.querySelectorAll('.probe-card')].map(el => texts(el, '.probe-label, .probe-ping, .probe-loss')),
+        lossOnly: lossOnly.querySelector('.probe-metrics').textContent.trim(),
+        gpu: [...gpu.querySelectorAll('.meter-block')].map(el => texts(el, '.meter-label, .meter-val')),
+        disk: [...document.querySelectorAll('.disk-chip')].map(el => texts(el, 'span, b'))
+      };
+    })()`)
+    assert.deepEqual(output.quota, ['Monthly Traffic', 'Max Dir', 'Resets day 17', '50.0%', '2.00 GB / 4.00 GB'])
+    assert.deepEqual(output.tags, ['edge', 'gpu'])
+    assert.deepEqual(output.probes, [
+      ['Timeout ISP', 'Timeout', 'Timeout'], ['Zero ISP', '0 ms', '0%'], ['Loss Only', '12%'], ['QA Custom Probe', '0 ms', '0%']
+    ])
+    assert.equal(output.lossOnly, '12%', 'a loss-only probe must not show a placeholder for disabled latency')
+    assert.deepEqual(output.gpu, [['QA GPU', '-'], ['Idle GPU', '0.0%']], 'unknown GPU usage is distinct from measured zero')
+    assert.deepEqual(output.disk, [
+      ['Read', '2.0 MB/s'], ['Write', '4.0 MB/s'], ['Read IOPS', '1.5K'],
+      ['Write IOPS', '600'], ['Await', '2.5 ms'], ['Util', '63%']
+    ])
+    const diskChart = await chartPanel(browser, 'Disk IO Throughput')
+    for (const [tab, title, series, min] of [
+      ['Throughput', 'Disk IO Throughput', ['Read', 'Write'], '1.0 MB/s'],
+      ['IOPS', 'Disk IOPS', ['Read IOPS', 'Write IOPS'], '750 IOPS'],
+      ['Util', 'Disk Utilization (%)', ['Util'], '31.5%'],
+      ['Await', 'Disk Await Latency (ms)', ['Await'], '1.3 ms']
+    ]) {
+      await browser.click(`${diskChart} .disk-tab`, tab)
+      await dom(browser, `${diskChart} .chart-title`, title)
+      await dom(browser, `${diskChart} .disk-tab.active`, tab)
+      assert.deepEqual(await browser.run(`Array.from(document.querySelectorAll('${diskChart} .legend-item > span:nth-child(2)'),
+        el => el.textContent.trim())`), series)
+      assert.equal(await browser.run(`document.querySelectorAll('${diskChart} .chart-svg polyline').length`), series.length)
+      await dom(browser, `${diskChart} .stat-item:first-child .stat-vals span:first-child b`, min)
+      if (tab === 'Util') {
+        assert.deepEqual(await browser.run(`Array.from(document.querySelectorAll('${diskChart} .y-tick'),
+          el => el.textContent.trim())`), ['0%', '50%', '100%'])
+      }
+    }
+    const gpu = await chartPanel(browser, 'GPU Utilization History (%)')
+    await dom(browser, `${gpu} .legend-item > span:nth-child(2)`, 'QA GPU')
+    assert.equal(await browser.run(`document.querySelectorAll('${gpu} .chart-svg polyline').length`), 1)
+
+    const session = await until(() => site.sessions[0], 'detail WebSocket')
+    sendSample(session, Date.now(), { ping_node_1: 27, loss_node_1: null, disk: { ...disk, util: 72 } })
+    await dom(browser, '.probe-card:last-child .probe-ping', '27 ms')
+    await dom(browser, '.probe-card:last-child .probe-loss', 'Timeout')
+    await dom(browser, '.disk-chip:last-child b', '72%')
+    assert.deepEqual(http(site).map(({ path }) => path).sort(), ['/api/config', '/api/history/all', '/api/server'])
+  })
+
   await t.test('configured WS deadline disconnects without background reconnect; explicit Resume opens a new session', async (t) => {
     const site = await mockSite(t, { assets, config: { frontend_ws_timeout_minutes: 0.02 } })
     await opened(t, browser, site)
     const session = await dashboard(browser, site)
+    await dom(browser, '.ws-pill .ws-pill-text', 'Live')
     await browser.wait('document.querySelector(".banner .btn-primary")?.textContent.trim() === "Resume Live"', 'dashboard timeout prompt')
+    await dom(browser, '.ws-pill .ws-pill-text', 'Paused')
     await until(() => session.closed, 'timed-out WS closed')
     await delay(1600)
     assert.equal(site.sessions.length, 1)
@@ -526,8 +795,40 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     assert.deepEqual(http(site).map(({ path }) => path), ['/api/config', '/api/servers'])
     await browser.click('.banner .btn-primary', 'Resume Live')
     await until(() => site.sessions[1]?.messages.length, 'manual reconnect')
+    await dom(browser, '.ws-pill .ws-pill-text', 'Live')
     assert.deepEqual(site.sessions[1].messages, [{ type: 'subscribe', scope: 'all', ids: ['edge-1'] }])
     assert.deepEqual(http(site).map(({ path }) => path), ['/api/config', '/api/servers'])
+  })
+
+  await t.test('a failed detail route does not retain the previous node WS timeout or timestamp', async (t) => {
+    const gate = Promise.withResolvers()
+    t.after(gate.resolve)
+    const site = await mockSite(t, { assets, config: { frontend_ws_timeout_minutes: 0.02 },
+      async route({ entry, json }) {
+        if (entry.path !== '/api/server' || entry.query.id !== 'missing-b') return false
+        await gate.promise
+        json(503, { error: 'Node B is unavailable' })
+        return true
+      } })
+    await opened(t, browser, site, { hash: '#/server/edge-1' })
+    await dom(browser, 'h1', 'QA Edge')
+    const session = await until(() => site.sessions[0], 'node A WebSocket')
+    await dom(browser, '.ws-pill .ws-pill-text', 'Paused')
+    await until(() => session.closed, 'node A socket closed on timeout')
+    assert.match(await browser.run('document.querySelector(".ws-pill").title'), /^Paused .*Updated \d{2}:\d{2}:\d{2}$/)
+    const pageTime = await browser.run('performance.timeOrigin')
+
+    await browser.run('location.hash = "#/server/missing-b"')
+    const pending = await until(() => http(site).find(({ path, query }) => path === '/api/server' && query.id === 'missing-b'),
+      'node B request reaches the server')
+    assert.equal(pending.status, null)
+    assert.equal(await browser.run('!!document.querySelector(".ws-pill")'), false, 'previous badge and tooltip are removed while B loads')
+    gate.resolve()
+    await dom(browser, '.banner.error span', 'Node B is unavailable')
+    assert.equal(pending.status, 503)
+    assert.equal(await browser.run('!!document.querySelector(".ws-pill, main h1, .banner .btn-primary")'), false)
+    assert.equal(await browser.run('performance.timeOrigin'), pageTime, 'node switch is in the same document')
+    assert.deepEqual(ws(site).map(({ query }) => query.subscribe), ['edge-1'])
   })
 
   await t.test('secondary WS waits for its own config and honors its deadline, which detail reuses', async (t) => {
@@ -547,12 +848,16 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     const config = await until(() => http(remote).find(({ path }) => path === '/api/config'), 'secondary config probe')
     assert.equal(config.status, null)
     assert.deepEqual(ws(remote), [], 'secondary must not open a socket with fallback settings while config is pending')
+    await dom(browser, '.ws-pill .ws-pill-text', 'Partial')
 
     gate.resolve()
     const remoteDash = await until(() => remote.sessions[0]?.messages.length && remote.sessions[0], 'secondary WS subscription')
     assert.deepEqual(remoteDash.messages, [{ type: 'subscribe', scope: 'all', ids: ['east'] }])
+    await dom(browser, '.ws-pill .ws-pill-text', 'Live')
     await until(() => remoteDash.closed, 'secondary dashboard deadline closes its socket')
     assert.equal(primary.closed, false, 'primary has no deadline')
+    await dom(browser, '.ws-pill .ws-pill-text', 'Partial')
+    assert.match(await browser.run('document.querySelector(".ws-pill").title'), /^Partial live \(some sites timed out or offline\)/)
 
     await browser.run(`[...document.querySelectorAll('article.card')]
       .find(el => el.querySelector('.card-name')?.textContent === 'QA Remote').click()`)

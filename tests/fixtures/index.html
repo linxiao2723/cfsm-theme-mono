@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8">
+  <title>LineChart regression fixtures</title>
+  <main id="app"></main>
+  <script type="module">
+    import { createApp, h } from 'vue'
+    import LineChart from '../../src/components/LineChart.vue'
+
+    const time = (minute, second = 0) => Date.UTC(2026, 0, 3, 12, minute, second)
+    const samples = (key, label, values) => ({ key, label, values })
+    const chart = (id, timestamps, series) => h(LineChart, {
+      id, title: id, timestamps, series, fixedMax: 100, nullLabel: 'Timeout', lang: 'en'
+    })
+
+    createApp({
+      render: () => [
+        chart('mixed', [time(20), time(0) / 1000, time(10)], [
+          samples('full', 'Full', [80, 20, 50]),
+          samples('short', 'Short', [60, 40])
+        ]),
+        chart('one', [time(0)], [samples('full', 'Full', [20])]),
+        chart('two', [time(10), time(0)], [samples('full', 'Full', [50, 20])]),
+        chart('same-minute', [time(0, 4), time(0, 48)], [samples('full', 'Full', [20, 30])])
+      ]
+    }).mount('#app')
+  </script>
+</html>

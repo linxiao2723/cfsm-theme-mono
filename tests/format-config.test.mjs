@@ -7,11 +7,51 @@ import {
   isTrustedApiBase, normalizeApiBase, resolveTrustedApiBase
 } from '../src/utils/config.js'
 import {
-  formatBillingPrice, formatExpiry, formatPrice, getCountryCode, getOsIconFile, getTrafficUsageBytes,
-  hasEverReported, isServerOnline, normalizeTimestamp, parseProbeMetric, parseTrafficLimitBytes, renewExpireDateIfNeeded
+  formatBillingPrice, formatCompactNumber, formatExpiry, formatPrice, formatTrafficCalcType, getCountryCode,
+  getOsIconFile, getTrafficUsageBytes, hasEverReported, isNewerVersion, isServerOnline, normalizeTimestamp,
+  parseProbeMetric, parseServerTags, parseTrafficLimitBytes, renewExpireDateIfNeeded
 } from '../src/utils/format.js'
 import { extractSampleMetrics, mergeServerMetrics } from '../src/utils/ws.js'
 import { browserGlobals, upstreamPublic } from './helpers/fixtures.mjs'
+
+test('server tags are trimmed, unique and in first-seen order for strings and arrays', () => {
+  assert.deepEqual(parseServerTags(' edge, ,gpu, edge, east coast '), ['edge', 'gpu', 'east coast'])
+  assert.deepEqual(parseServerTags([' gpu ', null, false, 12, 'edge', 'gpu', '  ']), ['gpu', 'edge'])
+  for (const value of [null, undefined, {}, 16, ' , ']) assert.deepEqual(parseServerTags(value), [])
+})
+
+test('traffic calculation labels cover direction aliases, case, and total fallback in both languages', () => {
+  for (const [raw, en, zh] of [
+    [' DL ', 'Inbound', '\u4ec5\u4e0b\u8f7d'], ['in', 'Inbound', '\u4ec5\u4e0b\u8f7d'],
+    ['ul', 'Outbound', '\u4ec5\u4e0a\u4f20'], ['OUT', 'Outbound', '\u4ec5\u4e0a\u4f20'],
+    ['max', 'Max Dir', '\u5355\u5411\u53d6\u5927'], ['min', 'Min Dir', '\u5355\u5411\u53d6\u5c0f'],
+    ['total', 'Total', '\u53cc\u5411\u603b\u8ba1'], ['invalid', 'Total', '\u53cc\u5411\u603b\u8ba1'],
+    [undefined, 'Total', '\u53cc\u5411\u603b\u8ba1']
+  ]) {
+    assert.equal(formatTrafficCalcType(raw, 'en'), en)
+    assert.equal(formatTrafficCalcType(raw, 'zh'), zh)
+  }
+})
+
+test('compact numbers keep zero and signs and switch to decimal K/M/B units', () => {
+  for (const [input, expected] of [
+    [0, '0'], [12.34, '12.3'], [999, '999'], [1000, '1.0K'], [' 1250 ', '1.3K'],
+    [999950, '1.0M'], [999950000, '1.0B'],
+    [-2500000, '-2.5M'], [1000000000, '1.0B'], ['', '-'], [null, '-'],
+    [false, '-'], [Infinity, '-'], ['invalid', '-']
+  ]) assert.equal(formatCompactNumber(input), expected, String(input))
+})
+
+test('upgrade versions compare numeric releases, prerelease stages and prefixes without accepting invalid inputs', () => {
+  for (const [latest, current, newer] of [
+    ['2.7.13', '2.7.12 Beta', true], ['2.7.12', '2.7.12 Beta', true],
+    ['v1.3.3', '1.3.2', true], ['2.10.0', '2.9.9', true],
+    ['2.7.12 RC.10', '2.7.12 RC.2', true], ['2.7.12 Beta', '2.7.12 Alpha', true],
+    ['2.7.12', '2.7.12', false], ['v2.7.12+build.2', '2.7.12+build.1', false],
+    ['2.7.12 Beta', '2.7.12', false], ['2.7.11', '2.7.12 Beta', false],
+    ['invalid', '2.7.12', false], ['2.7.12', 'invalid', false], ['2.7.12', null, false]
+  ]) assert.equal(isNewerVersion(latest, current), newer, `${latest} > ${current}`)
+})
 
 test('apiBase takes priority, splits sites, removes trailing slashes and ignores placeholders', (t) => {
   browserGlobals(t, { origin: 'http://localhost:8787', metas: {

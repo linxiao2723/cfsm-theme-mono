@@ -3,8 +3,16 @@
     <!-- 1. Nodes (uses /api/servers stats directly) -->
     <div class="summary-card">
       <div class="summary-label">
-        <span>{{ lang === 'zh' ? '节点' : 'Nodes' }}</span>
-        <span class="status-dot" :class="offlineCount === 0 ? 'online' : 'offline'"></span>
+        <span class="label-with-icon">
+          <svg class="sum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="6" rx="1.5" />
+            <rect x="3" y="14" width="18" height="6" rx="1.5" />
+            <circle cx="7" cy="7" r="0.8" fill="currentColor" />
+            <circle cx="7" cy="17" r="0.8" fill="currentColor" />
+          </svg>
+          <span>{{ lang === 'zh' ? '节点' : 'Nodes' }}</span>
+        </span>
+        <span class="status-dot" :class="offlineCount === 0 && totalCount > 0 ? 'online' : 'offline'"></span>
       </div>
       <div class="summary-value tnum">{{ onlineCount }} / {{ totalCount }}</div>
       <div class="summary-sub">
@@ -16,33 +24,67 @@
     <!-- 2. Busiest Node -->
     <div class="summary-card">
       <div class="summary-label">
-        <span>{{ lang === 'zh' ? '最忙节点' : 'Busiest Node' }}</span>
+        <span class="label-with-icon">
+          <svg class="sum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="7" y="7" width="10" height="10" rx="1.5" />
+            <path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4" />
+          </svg>
+          <span>{{ lang === 'zh' ? '最忙节点' : 'Busiest Node' }}</span>
+        </span>
+        <span v-if="busiest && busiest.ramPct !== null" class="summary-badge tnum">
+          RAM {{ busiest.ramPct.toFixed(0) }}%
+        </span>
       </div>
       <div class="summary-value tnum">{{ busiest ? `${busiest.cpu.toFixed(1)}%` : '-' }}</div>
-      <div class="summary-sub">{{ busiest ? busiest.name : (lang === 'zh' ? '暂无在线节点' : 'No active node') }}</div>
+      <div class="summary-sub tnum">
+        <template v-if="busiest">
+          {{ busiest.name }}<template v-if="busiest.load"> · {{ busiest.load }}</template>
+        </template>
+        <template v-else>{{ lang === 'zh' ? '暂无在线节点' : 'No active node' }}</template>
+      </div>
     </div>
 
     <!-- 3. Total Traffic -->
     <div class="summary-card">
       <div class="summary-label">
-        <span>{{ lang === 'zh' ? '累计流量' : 'Total Traffic' }}</span>
+        <span class="label-with-icon">
+          <svg class="sum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v18M7 16l5 5 5-5M7 8l5-5 5 5" />
+          </svg>
+          <span>{{ lang === 'zh' ? '累计流量' : 'Total Traffic' }}</span>
+        </span>
       </div>
-      <div class="summary-value tnum" style="font-size: 16px;">
-        <div>↓ {{ formatBytes(totalRx) }}</div>
-        <div style="color: var(--muted-foreground); font-size: 14px; font-weight: 500;">↑ {{ formatBytes(totalTx) }}</div>
+      <div class="summary-traffic tnum">
+        <div class="traffic-primary">↓ {{ formatBytes(totalRx) }}</div>
+        <div class="traffic-secondary">↑ {{ formatBytes(totalTx) }}</div>
       </div>
     </div>
 
     <!-- 4. Live Network Speed + Sparkline -->
     <div class="summary-card">
       <div class="summary-label">
-        <span>{{ lang === 'zh' ? '实时网速' : 'Live Network' }}</span>
-        <span class="tnum" style="font-size: 11px;">↓ {{ formatSpeed(totalInSpeed) }} · ↑ {{ formatSpeed(totalOutSpeed) }}</span>
+        <span class="label-with-icon">
+          <svg class="sum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="2 13 6 13 9 5 14 19 17 13 22 13" />
+          </svg>
+          <span>{{ lang === 'zh' ? '实时网速' : 'Live Network' }}</span>
+        </span>
+        <div class="live-speed-pair tnum">
+          <span>↓ {{ formatSpeed(totalInSpeed) }}</span>
+          <span class="muted-speed">↑ {{ formatSpeed(totalOutSpeed) }}</span>
+        </div>
       </div>
       <div class="sparkline-wrap">
         <svg viewBox="0 0 220 42" preserveAspectRatio="none" class="sparkline-svg">
-          <polyline v-if="rxPoints" :points="rxPoints" fill="none" stroke="var(--chart-1)" stroke-width="1.6" />
-          <polyline v-if="txPoints" :points="txPoints" fill="none" stroke="var(--chart-4)" stroke-width="1.3" stroke-dasharray="3 2" />
+          <defs>
+            <linearGradient :id="sparkGradId" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="var(--chart-1)" stop-opacity="0.16" />
+              <stop offset="100%" stop-color="var(--chart-1)" stop-opacity="0" />
+            </linearGradient>
+          </defs>
+          <path v-if="rxAreaPath" :d="rxAreaPath" :fill="`url(#${sparkGradId})`" />
+          <polyline v-if="rxPoints" :points="rxPoints" fill="none" stroke="var(--chart-1)" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" />
+          <polyline v-if="txPoints" :points="txPoints" fill="none" stroke="var(--chart-4)" stroke-width="1.25" stroke-dasharray="3 2" stroke-linejoin="round" stroke-linecap="round" />
         </svg>
       </div>
     </div>
@@ -50,8 +92,8 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
-import { formatBytes, formatSpeed, isServerOnline, toNum } from '../utils/format.js'
+import { computed, useId } from 'vue'
+import { formatBytes, formatSpeed, isServerOnline, pct, toNum } from '../utils/format.js'
 
 const props = defineProps({
   servers: { type: Array, default: () => [] },
@@ -61,6 +103,7 @@ const props = defineProps({
   lang: { type: String, default: 'zh' }
 })
 
+const sparkGradId = `cfsm-spark-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`
 const effectiveNow = computed(() => props.now || Date.now())
 
 const totalCount = computed(() => props.stats ? toNum(props.stats.total, props.servers.length) : props.servers.length)
@@ -73,7 +116,13 @@ const busiest = computed(() => {
     if (!isServerOnline(s, effectiveNow.value)) continue
     const c = toNum(s.cpu, 0)
     if (!maxNode || c > maxNode.cpu) {
-      maxNode = { name: s.name || s.id, cpu: c }
+      const firstLoad = String(s.load_avg || '').trim().split(/\s+/)[0] || ''
+      maxNode = {
+        name: s.name || s.id,
+        cpu: c,
+        ramPct: pct(s.ram_used, s.ram_total),
+        load: firstLoad
+      }
     }
   }
   return maxNode
@@ -100,18 +149,16 @@ const totalOutSpeed = computed(() => {
   return props.servers.reduce((acc, s) => acc + (isServerOnline(s, effectiveNow.value) ? toNum(s.net_out_speed, 0) : 0), 0)
 })
 
-function buildPoints(series, maxVal) {
-  if (series.length < 2) return ''
+function buildCoords(series, maxVal) {
+  if (series.length < 2) return []
   const w = 220
   const h = 38
   const safeMax = Math.max(maxVal, 1024)
-  return series
-    .map((v, i) => {
-      const x = (i / (series.length - 1)) * w
-      const y = h - Math.min(1, v / safeMax) * (h - 4) + 2
-      return `${x.toFixed(1)},${y.toFixed(1)}`
-    })
-    .join(' ')
+  return series.map((v, i) => {
+    const x = (i / (series.length - 1)) * w
+    const y = h - Math.min(1, v / safeMax) * (h - 4) + 2
+    return [x, y]
+  })
 }
 
 const maxHist = computed(() => {
@@ -123,14 +170,76 @@ const maxHist = computed(() => {
   return m
 })
 
-const rxPoints = computed(() => buildPoints(props.speedHistory.map((p) => p.rx), maxHist.value))
-const txPoints = computed(() => buildPoints(props.speedHistory.map((p) => p.tx), maxHist.value))
+const rxCoords = computed(() => buildCoords(props.speedHistory.map((p) => p.rx), maxHist.value))
+const txCoords = computed(() => buildCoords(props.speedHistory.map((p) => p.tx), maxHist.value))
+
+const rxPoints = computed(() => rxCoords.value.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' '))
+const txPoints = computed(() => txCoords.value.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' '))
+
+const rxAreaPath = computed(() => {
+  const coords = rxCoords.value
+  if (coords.length < 2) return ''
+  const first = coords[0]
+  const last = coords[coords.length - 1]
+  const line = coords.map(([x, y]) => `L${x.toFixed(1)} ${y.toFixed(1)}`).join(' ')
+  return `M${first[0].toFixed(1)} 42 ${line} L${last[0].toFixed(1)} 42 Z`
+})
 </script>
 
 <style scoped>
+.label-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.sum-icon {
+  width: 13px;
+  height: 13px;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+.summary-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--muted-foreground);
+}
+.summary-traffic {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.traffic-primary {
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+.traffic-secondary {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  line-height: 1.25;
+}
+.live-speed-pair {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--foreground);
+}
+.muted-speed {
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
 .sparkline-wrap {
-  margin-top: 8px;
-  height: 42px;
+  margin-top: 6px;
+  height: 40px;
   width: 100%;
 }
 .sparkline-svg {

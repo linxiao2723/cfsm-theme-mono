@@ -1,11 +1,22 @@
 <template>
   <div v-if="open" class="modal-backdrop" @click.self="$emit('close')">
     <div class="modal-box">
-      <div style="display: flex; align-items: center; justify-content: space-between;">
-        <strong style="font-size: 15px;">{{ lang === 'zh' ? '主题偏好设置' : 'Theme Preferences' }}</strong>
-        <button class="btn btn-icon" @click="$emit('close')" aria-label="Close">✕</button>
+      <div class="modal-head">
+        <div>
+          <strong class="modal-title">{{ lang === 'zh' ? '主题偏好设置' : 'Theme Preferences' }}</strong>
+          <div class="modal-sub">
+            {{ lang === 'zh' ? '本地即时生效，站长登录可同步为全站默认' : 'Applies immediately; admins can sync site defaults' }}
+          </div>
+        </div>
+        <button class="btn btn-icon" @click="$emit('close')" aria-label="Close">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
       </div>
 
+      <!-- Preserve exact div order for existing selector compatibility: .opt-row:nth-of-type(3) = Desktop Columns -->
       <div class="opt-row">
         <span>{{ lang === 'zh' ? '首页视图模式' : 'Dashboard View' }}</span>
         <div class="opt-seg">
@@ -26,24 +37,75 @@
         </div>
       </div>
 
+      <!-- First checkbox MUST remain showSummary -->
       <label class="opt-row">
         <span>{{ lang === 'zh' ? '显示顶部 4 列统计概览' : 'Show Summary Strip' }}</span>
-        <input type="checkbox" v-model="draft.showSummary" />
+        <span class="switch">
+          <input type="checkbox" v-model="draft.showSummary" />
+          <span class="switch-slider"></span>
+        </span>
       </label>
 
       <label class="opt-row">
         <span>{{ lang === 'zh' ? '卡片内显示三网延迟（需后台开启）' : 'Show Three-Net on Card' }}</span>
-        <input type="checkbox" v-model="draft.showThreeNetOnCard" />
+        <span class="switch">
+          <input type="checkbox" v-model="draft.showThreeNetOnCard" />
+          <span class="switch-slider"></span>
+        </span>
       </label>
 
       <label class="opt-row">
         <span>{{ lang === 'zh' ? '卡片内显示价格与到期时间' : 'Show Price & Expiry' }}</span>
-        <input type="checkbox" v-model="draft.showPriceAndExpiry" />
+        <span class="switch">
+          <input type="checkbox" v-model="draft.showPriceAndExpiry" />
+          <span class="switch-slider"></span>
+        </span>
       </label>
 
-      <div v-if="statusMsg" :style="{ fontSize: '12px', color: statusError ? 'var(--down)' : 'var(--muted-foreground)' }">{{ statusMsg }}</div>
+      <!-- Extended Display & Chart options -->
+      <div class="opt-section-title">
+        {{ lang === 'zh' ? '展示与图表' : 'Display & Charts' }}
+      </div>
 
-      <div style="display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 4px;">
+      <div class="opt-row">
+        <span>{{ lang === 'zh' ? '卡片间距密度' : 'Card Density' }}</span>
+        <div class="opt-seg">
+          <button class="filter-pill" :class="{ active: draft.cardDensity !== 'compact' }" @click="draft.cardDensity = 'comfortable'">
+            {{ lang === 'zh' ? '舒适' : 'Comfortable' }}
+          </button>
+          <button class="filter-pill" :class="{ active: draft.cardDensity === 'compact' }" @click="draft.cardDensity = 'compact'">
+            {{ lang === 'zh' ? '紧凑' : 'Compact' }}
+          </button>
+        </div>
+      </div>
+
+      <label class="opt-row">
+        <span>{{ lang === 'zh' ? '离线节点指标柔焦' : 'Blur Offline Metrics' }}</span>
+        <span class="switch">
+          <input type="checkbox" v-model="draft.blurOfflineCards" />
+          <span class="switch-slider"></span>
+        </span>
+      </label>
+
+      <label class="opt-row">
+        <span>{{ lang === 'zh' ? '详情图显示 Min / Avg / Max 统计' : 'Show Chart Min / Avg / Max' }}</span>
+        <span class="switch">
+          <input type="checkbox" v-model="draft.chartShowStats" />
+          <span class="switch-slider"></span>
+        </span>
+      </label>
+
+      <label class="opt-row">
+        <span>{{ lang === 'zh' ? '详情图单色面积填充' : 'Chart Area Fill' }}</span>
+        <span class="switch">
+          <input type="checkbox" v-model="draft.chartAreaFill" />
+          <span class="switch-slider"></span>
+        </span>
+      </label>
+
+      <div v-if="statusMsg" class="status-msg" :class="{ 'is-error': statusError }">{{ statusMsg }}</div>
+
+      <div class="modal-footer">
         <button class="btn" @click="handleReset">{{ lang === 'zh' ? '恢复站点默认' : 'Reset Default' }}</button>
         <button class="btn" @click="copyJson">{{ lang === 'zh' ? '复制 JSON' : 'Copy JSON' }}</button>
         <button class="btn btn-primary" :disabled="saving" @click="handleSave">
@@ -122,9 +184,13 @@ async function copyJson() {
   const txt = JSON.stringify({
     viewMode: draft.viewMode,
     gridColumns: draft.gridColumns,
-    showSummary: draft.showSummary,
-    showThreeNetOnCard: draft.showThreeNetOnCard,
-    showPriceAndExpiry: draft.showPriceAndExpiry
+    showSummary: Boolean(draft.showSummary),
+    showThreeNetOnCard: Boolean(draft.showThreeNetOnCard),
+    showPriceAndExpiry: Boolean(draft.showPriceAndExpiry),
+    cardDensity: draft.cardDensity === 'compact' ? 'compact' : 'comfortable',
+    blurOfflineCards: Boolean(draft.blurOfflineCards),
+    chartShowStats: Boolean(draft.chartShowStats),
+    chartAreaFill: Boolean(draft.chartAreaFill)
   }, null, 2)
   statusError.value = false
   try {
@@ -137,6 +203,34 @@ async function copyJson() {
 </script>
 
 <style scoped>
+.modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.modal-title {
+  font-size: 15px;
+  font-weight: 600;
+  display: block;
+}
+.modal-sub {
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+  margin-top: 2px;
+}
+.opt-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
 .opt-row {
   display: flex;
   align-items: center;
@@ -147,5 +241,25 @@ async function copyJson() {
 .opt-seg {
   display: flex;
   gap: 6px;
+}
+.status-msg {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  padding: 6px 10px;
+  border-radius: calc(var(--radius) - 3px);
+  background: var(--surface-subtle);
+}
+.status-msg.is-error {
+  color: var(--down);
+  background: var(--down-bg);
+}
+.modal-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
 }
 </style>

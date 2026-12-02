@@ -45,7 +45,7 @@
         </button>
       </div>
 
-      <div style="display: flex; align-items: center; gap: 8px;">
+      <div class="toolbar-right" style="display: flex; align-items: center; gap: 8px;">
         <input
           v-model.trim="searchQuery"
           type="search"
@@ -75,7 +75,10 @@
     <div
       v-else-if="themeOptions.viewMode === 'grid'"
       class="cards-grid"
-      :class="{ 'density-3': themeOptions.gridColumns === 3 }"
+      :class="{
+        'density-3': themeOptions.gridColumns === 3,
+        'is-compact': themeOptions.cardDensity === 'compact'
+      }"
     >
       <ServerCard
         v-for="srv in filteredServers"
@@ -84,6 +87,8 @@
         :sys-config="getCardSysConfig(srv)"
         :show-three-net-on-card="themeOptions.showThreeNetOnCard"
         :show-price-and-expiry="themeOptions.showPriceAndExpiry"
+        :blur-offline-cards="themeOptions.blurOfflineCards"
+        :compact="themeOptions.cardDensity === 'compact'"
         :now="nowTick"
         :lang="lang"
         @select="goDetail"
@@ -151,6 +156,7 @@ import {
   lang,
   mergeRuntimeSysConfig,
   setSiteSysConfigs,
+  setWsLiveState,
   sysConfig,
   themeOptions,
   updateThemeOptions
@@ -169,6 +175,8 @@ const speedHistory = ref([])
 const nowTick = ref(Date.now())
 
 let wsClients = []
+const wsStatusByClient = new Map()
+let pendingSiteConfigCount = 0
 // 1-second batching buffer (Rule 10: Dashboard renders at most once per second)
 const pendingBuffer = new Map()
 let appliedFieldTs = new Map()
@@ -407,6 +415,7 @@ function flushBufferedUpdates() {
     servers.value = nextList
     reconcileStats(now)
     recordSpeedPoint(now)
+    syncDashboardWsLiveState(now)
   }
 }
 
@@ -473,6 +482,33 @@ function handleBatchUpdate(apiBase, updates, msgTs) {
   }
 }
 
+function syncDashboardWsLiveState(updatedAt) {
+  if (isUnmounted) {
+    setWsLiveState('idle', 0)
+    return
+  }
+  const statuses = Array.from(wsStatusByClient.values())
+  const hasConnected = statuses.includes('connected')
+  const hasNonConnected = pendingSiteConfigCount > 0 || statuses.some((s) => s !== 'connected')
+  if (hasConnected && hasNonConnected) {
+    setWsLiveState('partial', updatedAt)
+  } else if (hasConnected) {
+    setWsLiveState('connected', updatedAt)
+  } else if (pendingSiteConfigCount > 0 || statuses.includes('connecting')) {
+    setWsLiveState('connecting', updatedAt)
+  } else if (statuses.includes('disconnected')) {
+    setWsLiveState('disconnected', updatedAt)
+  } else if (wsTimedOut.value || statuses.includes('timeout')) {
+    setWsLiveState('timeout')
+  } else if (statuses.includes('failed')) {
+    setWsLiveState('failed')
+  } else if (statuses.includes('paused') || document.hidden) {
+    setWsLiveState('paused')
+  } else {
+    setWsLiveState('idle', 0)
+  }
+}
+
 function clearPendingWsUpdates() {
   pendingBuffer.clear()
   if (flushTimer) {
@@ -483,9 +519,20 @@ function clearPendingWsUpdates() {
 
 function disconnectAllWs() {
   wsConnectVersion += 1
+  pendingSiteConfigCount = 0
   clearPendingWsUpdates()
   wsClients.forEach((c) => c.disconnect())
   wsClients = []
+  wsStatusByClient.clear()
+  if (!isUnmounted) {
+    if (wsTimedOut.value) {
+      setWsLiveState('timeout')
+    } else if (document.hidden) {
+      setWsLiveState('paused')
+    } else {
+      setWsLiveState('idle', 0)
+    }
+  }
 }
 
 function connectAllWs(byBaseIds) {
@@ -506,12 +553,21 @@ function connectAllWs(byBaseIds) {
       ids,
       timeoutMinutes,
       onBatchUpdate: (updates, msgTs) => handleBatchUpdate(apiBase, updates, msgTs),
+      onStatusChange: (status) => {
+        if (isUnmounted || !wsClients.includes(client)) return
+        wsStatusByClient.set(client, status)
+        syncDashboardWsLiveState(status === 'connected' ? Date.now() : undefined)
+      },
       onTimeoutPrompt: () => {
         if (isUnmounted || !wsClients.includes(client)) return
         wsTimedOut.value = true
+        wsStatusByClient.set(client, 'timeout')
+        syncDashboardWsLiveState()
       }
     })
     wsClients.push(client)
+    wsStatusByClient.set(client, 'connecting')
+    syncDashboardWsLiveState()
     client.connect()
   }
 
@@ -520,11 +576,18 @@ function connectAllWs(byBaseIds) {
     if (cachedSiteCfg || typeof loadSiteConfigOnce !== 'function') {
       openClientForBase(apiBase, ids, cachedSiteCfg)
     } else {
+      pendingSiteConfigCount += 1
+      syncDashboardWsLiveState()
       Promise.resolve()
         .then(() => loadSiteConfigOnce(apiBase))
         .catch(() => null)
         .then((loadedCfg) => {
-          if (isUnmounted || document.hidden || wsTimedOut.value || connectToken !== wsConnectVersion) return
+          if (connectToken !== wsConnectVersion) return
+          pendingSiteConfigCount = Math.max(0, pendingSiteConfigCount - 1)
+          if (isUnmounted || document.hidden || wsTimedOut.value) {
+            syncDashboardWsLiveState()
+            return
+          }
           const resolvedCfg = (typeof getSiteConfig === 'function' ? getSiteConfig(apiBase) : null) || loadedCfg
           openClientForBase(apiBase, ids, resolvedCfg)
         })
@@ -648,6 +711,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', handleVisibilityChange)
   stopClock()
   disconnectAllWs()
+  setWsLiveState('idle', 0)
 })
 </script>
 

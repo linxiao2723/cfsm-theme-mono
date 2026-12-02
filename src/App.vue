@@ -2,32 +2,73 @@
   <div class="app-shell">
     <header class="sticky-header">
       <div class="container header-inner">
-        <button class="brand-btn" @click="$router.push('/')">
-          <span class="status-dot online"></span>
-          <span>{{ sysConfig.site_title || 'Server Monitor' }}</span>
-        </button>
+        <div class="brand-group">
+          <button class="brand-btn" @click="$router.push('/')">
+            <span class="status-dot online"></span>
+            <span class="brand-title">{{ sysConfig.site_title || 'Server Monitor' }}</span>
+          </button>
+
+          <span
+            v-if="wsLiveState.status !== 'idle'"
+            class="pill ws-pill tnum"
+            role="status"
+            :title="wsStatusTitle"
+            :aria-label="wsStatusTitle"
+          >
+            <span class="status-dot" :class="wsDotClass" aria-hidden="true"></span>
+            <span class="ws-pill-text" aria-hidden="true">{{ wsStatusLabel }}</span>
+            <span class="sr-only">{{ wsStatusTitle }}</span>
+          </span>
+        </div>
 
         <div class="header-actions">
           <button
-            class="btn"
+            class="btn header-btn"
             @click="settingsOpen = true"
             :title="lang === 'zh' ? '主题设置' : 'Theme Settings'"
           >
-            {{ lang === 'zh' ? '主题设置' : 'Settings' }}
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="4" y1="6" x2="20" y2="6" />
+              <line x1="4" y1="12" x2="20" y2="12" />
+              <line x1="4" y1="18" x2="20" y2="18" />
+              <circle cx="9" cy="6" r="2" fill="var(--card)" />
+              <circle cx="15" cy="12" r="2" fill="var(--card)" />
+              <circle cx="11" cy="18" r="2" fill="var(--card)" />
+            </svg>
+            <span class="hide-on-mobile">{{ lang === 'zh' ? '主题设置' : 'Settings' }}</span>
           </button>
 
-          <button class="btn" @click="toggleLanguage" :title="lang === 'zh' ? '切换语言' : 'Switch Language'">
+          <button class="btn header-btn" @click="toggleLanguage" :title="lang === 'zh' ? '切换语言' : 'Switch Language'">
             {{ lang === 'zh' ? 'EN' : '中文' }}
           </button>
 
           <button class="btn btn-icon" @click="toggleDarkMode" :title="isDark ? 'Light Mode' : 'Dark Mode'" aria-label="Toggle theme">
-            <span v-if="isDark">☀</span>
-            <span v-else>☾</span>
+            <svg v-if="isDark" class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <line x1="12" y1="2" x2="12" y2="4.5" />
+              <line x1="12" y1="19.5" x2="12" y2="22" />
+              <line x1="4.93" y1="4.93" x2="6.7" y2="6.7" />
+              <line x1="17.3" y1="17.3" x2="19.07" y2="19.07" />
+              <line x1="2" y1="12" x2="4.5" y2="12" />
+              <line x1="19.5" y1="12" x2="22" y2="12" />
+              <line x1="4.93" y1="19.07" x2="6.7" y2="17.3" />
+              <line x1="17.3" y1="6.7" x2="19.07" y2="4.93" />
+            </svg>
+            <svg v-else class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
           </button>
 
           <!-- Rule: Admin entry MUST link directly to /admin#/admin -->
-          <a href="/admin#/admin" class="btn">
-            {{ sysConfig.authorization ? (lang === 'zh' ? '进入后台' : 'Admin') : (lang === 'zh' ? '登录' : 'Sign In') }}
+          <a href="/admin#/admin" class="btn header-btn">
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path v-if="sysConfig.authorization" d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z" />
+              <template v-else>
+                <rect x="5" y="11" width="14" height="10" rx="2" />
+                <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+              </template>
+            </svg>
+            <span>{{ sysConfig.authorization ? (lang === 'zh' ? '进入后台' : 'Admin') : (lang === 'zh' ? '登录' : 'Sign In') }}</span>
           </a>
         </div>
       </div>
@@ -44,7 +85,7 @@
     </div>
 
     <footer class="container site-footer">
-      <div>
+      <div class="footer-brand">
         <a
           href="https://github.com/huilang-me/CF-Server-Monitor/"
           target="_blank"
@@ -52,6 +93,16 @@
           :title="sysConfig.version ? `CF-Server-Monitor ${sysConfig.version}` : 'CF-Server-Monitor'"
         >
           Powered by CF-Server-Monitor
+        </a>
+        <a
+          v-if="hasWorkersUpdate"
+          href="https://github.com/huilang-me/CF-Server-Monitor/releases"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="pill update-pill tnum"
+          :title="lang === 'zh' ? `发现新版本 ${sysConfig.last_workers_version}` : `New Workers version ${sysConfig.last_workers_version} available`"
+        >
+          <span>{{ lang === 'zh' ? `可更新 ${sysConfig.last_workers_version}` : `Update ${sysConfig.last_workers_version}` }}</span>
         </a>
       </div>
       <div class="tnum">Theme: CFSM Mono</div>
@@ -63,10 +114,11 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import TurnstileModal from './components/TurnstileModal.vue'
 import ThemeSettingsModal from './components/ThemeSettingsModal.vue'
 import { loadConfigOnce } from './utils/api.js'
+import { isNewerVersion } from './utils/format.js'
 import {
   initThemeFromConfig,
   isDark,
@@ -74,11 +126,66 @@ import {
   syncCustomBackgroundClass,
   sysConfig,
   toggleDarkMode,
-  toggleLanguage
+  toggleLanguage,
+  wsLiveState
 } from './composables/useTheme.js'
 
 const settingsOpen = ref(false)
 const configError = ref('')
+
+const hasWorkersUpdate = computed(() => {
+  return sysConfig.authorization === true && isNewerVersion(sysConfig.last_workers_version, sysConfig.version)
+})
+
+const wsDotClass = computed(() => {
+  switch (wsLiveState.status) {
+    case 'connected':
+      return 'online pulse'
+    case 'partial':
+      return 'partial'
+    case 'connecting':
+    case 'disconnected':
+      return 'connecting'
+    case 'failed':
+      return 'failed'
+    default:
+      return 'offline'
+  }
+})
+
+const wsStatusLabel = computed(() => {
+  const zh = lang.value === 'zh'
+  switch (wsLiveState.status) {
+    case 'connected':
+      return zh ? '实时' : 'Live'
+    case 'partial':
+      return zh ? '部分实时' : 'Partial'
+    case 'connecting':
+    case 'disconnected':
+      return zh ? '连接中' : 'Syncing'
+    case 'timeout':
+    case 'paused':
+      return zh ? '已暂停' : 'Paused'
+    case 'failed':
+      return zh ? '已断开' : 'Offline'
+    default:
+      return ''
+  }
+})
+
+const wsStatusTitle = computed(() => {
+  const zh = lang.value === 'zh'
+  const base = wsLiveState.status === 'partial'
+    ? (zh ? '部分实时（存在站点已超时或断开）' : 'Partial live (some sites timed out or offline)')
+    : wsStatusLabel.value
+  if (!wsLiveState.updatedAt) return base
+  const d = new Date(wsLiveState.updatedAt)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mi = String(d.getMinutes()).padStart(2, '0')
+  const ss = String(d.getSeconds()).padStart(2, '0')
+  const timeStr = `${hh}:${mi}:${ss}`
+  return zh ? `${base} · 最近更新 ${timeStr}` : `${base} · Updated ${timeStr}`
+})
 
 async function loadSiteConfig() {
   configError.value = ''
@@ -107,5 +214,74 @@ onMounted(() => {
 }
 .app-body {
   flex: 1;
+}
+.brand-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.brand-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ws-pill {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  background: var(--card);
+  color: var(--muted-foreground);
+  box-shadow: var(--shadow-sm);
+}
+.status-dot.partial {
+  background: var(--online);
+  box-shadow: 0 0 0 2px color-mix(in oklch, var(--down) 45%, transparent);
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.btn-svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+.footer-brand {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.update-pill {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  color: var(--foreground);
+  border-color: var(--border-strong);
+  background: var(--card);
+}
+.update-pill:hover {
+  background: var(--secondary);
+  text-decoration: none;
+}
+@media (max-width: 640px) {
+  .ws-pill {
+    padding: 0 6px;
+  }
+  .ws-pill-text,
+  .hide-on-mobile {
+    display: none;
+  }
+  .header-btn {
+    padding: 0 9px;
+  }
 }
 </style>

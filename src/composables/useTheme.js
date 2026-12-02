@@ -23,7 +23,11 @@ const DEFAULT_THEME_OPTIONS = {
   gridColumns: 4,         // 4 | 3
   showSummary: true,
   showThreeNetOnCard: true,
-  showPriceAndExpiry: true
+  showPriceAndExpiry: true,
+  cardDensity: 'comfortable', // 'comfortable' | 'compact'
+  blurOfflineCards: true,
+  chartShowStats: true,
+  chartAreaFill: true
 }
 
 export const sysConfig = reactive({
@@ -61,6 +65,19 @@ export const siteSysConfigs = reactive({})
 export const themeOptions = reactive({ ...DEFAULT_THEME_OPTIONS })
 export const isDark = ref(false)
 export const lang = ref('zh')
+export const wsLiveState = reactive({
+  status: 'idle',
+  updatedAt: 0
+})
+
+export function setWsLiveState(status, updatedAt) {
+  wsLiveState.status = status || 'idle'
+  if (wsLiveState.status === 'idle' || updatedAt === 0) {
+    wsLiveState.updatedAt = 0
+  } else if (typeof updatedAt === 'number' && updatedAt > 0) {
+    wsLiveState.updatedAt = updatedAt
+  }
+}
 
 let bgListenersBound = false
 let colorSchemeListenerBound = false
@@ -326,7 +343,11 @@ export async function updateThemeOptions(patch, syncToBackend = false) {
     gridColumns: themeOptions.gridColumns,
     showSummary: Boolean(themeOptions.showSummary),
     showThreeNetOnCard: Boolean(themeOptions.showThreeNetOnCard),
-    showPriceAndExpiry: Boolean(themeOptions.showPriceAndExpiry)
+    showPriceAndExpiry: Boolean(themeOptions.showPriceAndExpiry),
+    cardDensity: themeOptions.cardDensity === 'compact' ? 'compact' : 'comfortable',
+    blurOfflineCards: Boolean(themeOptions.blurOfflineCards),
+    chartShowStats: Boolean(themeOptions.chartShowStats),
+    chartAreaFill: Boolean(themeOptions.chartAreaFill)
   }
   try { localStorage.setItem(LOCAL_OPTS_KEY, JSON.stringify(plain)) } catch {}
   if (syncToBackend && sysConfig.authorization) {
