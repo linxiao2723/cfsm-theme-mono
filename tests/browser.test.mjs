@@ -373,7 +373,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     ])
     assert.deepEqual(http(site).find(({ method }) => method === 'POST').body, { theme_options: {
       viewMode: 'grid', gridColumns: 3, showSummary: true, showThreeNetOnCard: true, showPriceAndExpiry: true,
-      cardDensity: 'comfortable', blurOfflineCards: true, chartShowStats: true, chartAreaFill: true
+      cardDensity: 'comfortable', blurOfflineCards: true, chartShowStats: true, chartAreaFill: true, liquidGlass: true
     } })
     assert.deepEqual(ws(site).map(({ status, query, cookie }) => [status, query, cookie]), [
       [101, { subscribe: 'all' }, true], [101, { subscribe: 'edge-1' }, true]
@@ -479,15 +479,20 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
       const card = document.querySelector('${card}');
       const metrics = card.querySelector('.card-metrics-wrap');
       return [card.classList.contains('is-compact'), card.classList.contains('is-offline'),
-        metrics.classList.contains('blurred'), getComputedStyle(metrics).filter];
+        metrics.classList.contains('blurred'), getComputedStyle(metrics).filter,
+        document.documentElement.classList.contains('liquid-glass'),
+        !!document.querySelector('.liquid-ambient'),
+        getComputedStyle(card).backdropFilter];
     })()`)
     const original = await cardAppearance()
     assert.deepEqual(original.slice(0, 3), [false, true, true])
     assert.match(original[3], /blur\(/)
+    assert.deepEqual(original.slice(4, 6), [true, true])
+    assert.match(original[6], /blur\(/)
 
     await browser.click('button[title="Theme Settings"]')
     await browser.click('.modal-box .opt-row button', 'Compact')
-    for (const label of ['Blur Offline Metrics', 'Show Chart Min / Avg / Max', 'Chart Area Fill']) {
+    for (const label of ['Blur Offline Metrics', 'Show Chart Min / Avg / Max', 'Chart Area Fill', 'Liquid Glass']) {
       assert.deepEqual(await browser.run(`(() => {
         const row = [...document.querySelectorAll('.modal-box label.opt-row')]
           .find(el => el.firstElementChild.textContent.trim() === ${JSON.stringify(label)});
@@ -501,22 +506,72 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     assert.deepEqual(post.map(({ path, status, authorization, body }) => [path, status, authorization, body]), [
       ['/api/theme_options', 200, bearer, { theme_options: {
         viewMode: 'grid', gridColumns: 4, showSummary: true, showThreeNetOnCard: true, showPriceAndExpiry: true,
-        cardDensity: 'compact', blurOfflineCards: false, chartShowStats: false, chartAreaFill: false
+        cardDensity: 'compact', blurOfflineCards: false, chartShowStats: false, chartAreaFill: false, liquidGlass: false
       } }]
     ])
-    assert.deepEqual(await cardAppearance(), [true, true, false, 'none'])
+    assert.deepEqual(await cardAppearance(), [true, true, false, 'none', false, false, 'none'])
 
     const pageTime = await browser.run('performance.timeOrigin')
     await browser.run('localStorage.removeItem("cfsm_mono_theme_options")')
     await browser.send('Page.reload', { ignoreCache: true })
     await browser.wait(`performance.timeOrigin !== ${pageTime} && !!document.querySelector('article.card.is-compact')`,
       'reloaded dashboard uses server-saved compact density')
-    assert.deepEqual(await cardAppearance(), [true, true, false, 'none'])
+    assert.deepEqual(await cardAppearance(), [true, true, false, 'none', false, false, 'none'])
     await browser.click(card)
     const cpuChart = await chartPanel(browser, 'CPU & Memory History')
     assert.ok(await browser.run(`document.querySelectorAll('${cpuChart} .chart-svg polyline').length > 0`))
     assert.equal(await browser.run(`document.querySelectorAll('${cpuChart} .chart-stats, ${cpuChart} .chart-svg path[fill^="url("]').length`), 0,
       'chart keeps its lines but not its stats or gradient fill')
+  })
+
+  await t.test('liquid glass enables ambient light field, pointer specular glint, and dark mode toggle', async (t) => {
+    const site = await mockSite(t, { assets })
+    await opened(t, browser, site)
+    await dashboard(browser, site)
+    const initial = await browser.run(`(() => {
+      const card = document.querySelector('article.card');
+      const ambient = document.querySelector('.liquid-ambient');
+      return {
+        liquidClass: document.documentElement.classList.contains('liquid-glass'),
+        isDark: document.documentElement.classList.contains('dark'),
+        ambientDisplay: ambient ? getComputedStyle(ambient).display : null,
+        cardBackdrop: getComputedStyle(card).backdropFilter
+      };
+    })()`)
+    assert.equal(initial.liquidClass, true)
+    assert.equal(initial.ambientDisplay, 'block')
+    assert.match(initial.cardBackdrop, /blur\(/)
+
+    const rect = await browser.run(`(() => {
+      const r = document.querySelector('article.card').getBoundingClientRect();
+      return { x: r.left + r.width * 0.75, y: r.top + r.height * 0.25 };
+    })()`)
+    await browser.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y })
+    await browser.wait(`!!document.querySelector('article.card').style.getPropertyValue('--glass-mx')`, 'pointer glint CSS vars updated')
+
+    await browser.click('button[aria-label="Toggle theme"]')
+    assert.deepEqual(await browser.run(`[document.documentElement.classList.contains('dark'), document.documentElement.classList.contains('liquid-glass')]`), [
+      !initial.isDark, true
+    ])
+  })
+
+  await t.test('liquid glass hides ambient orbs when custom_bg is active while preserving glass blur', async (t) => {
+    const bgSvg = 'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%228%22%20height%3D%228%22%3E%3Crect%20width%3D%228%22%20height%3D%228%22%20fill%3D%22black%22%2F%3E%3C%2Fsvg%3E'
+    const bgSite = await mockSite(t, { assets, config: { custom_bg: bgSvg } })
+    await opened(t, browser, bgSite)
+    await dashboard(browser, bgSite)
+    const customBgState = await browser.run(`(() => {
+      const ambient = document.querySelector('.liquid-ambient');
+      const card = document.querySelector('article.card');
+      return {
+        hasCustomBg: document.body.classList.contains('has-custom-bg'),
+        ambientDisplay: ambient ? getComputedStyle(ambient).display : null,
+        cardBackdrop: getComputedStyle(card).backdropFilter
+      };
+    })()`)
+    assert.equal(customBgState.hasCustomBg, true)
+    assert.equal(customBgState.ambientDisplay, 'none')
+    assert.match(customBgState.cardBackdrop, /blur\(/)
   })
 
   await t.test('card runtime switches and detail charts preserve disabled, timeout and measured zero', async (t) => {

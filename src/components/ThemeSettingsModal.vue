@@ -103,6 +103,14 @@
         </span>
       </label>
 
+      <label class="opt-row">
+        <span>{{ lang === 'zh' ? '液态玻璃效果' : 'Liquid Glass' }}</span>
+        <span class="switch">
+          <input type="checkbox" v-model="draft.liquidGlass" />
+          <span class="switch-slider"></span>
+        </span>
+      </label>
+
       <div v-if="statusMsg" class="status-msg" :class="{ 'is-error': statusError }">{{ statusMsg }}</div>
 
       <div class="modal-footer">
@@ -118,7 +126,7 @@
 
 <script setup>
 import { onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { resetLocalThemeOptions, sysConfig, themeOptions, updateThemeOptions } from '../composables/useTheme.js'
+import { resetLocalThemeOptions, serializeThemeOptions, sysConfig, themeOptions, updateThemeOptions } from '../composables/useTheme.js'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -181,17 +189,7 @@ function handleReset() {
 }
 
 async function copyJson() {
-  const txt = JSON.stringify({
-    viewMode: draft.viewMode,
-    gridColumns: draft.gridColumns,
-    showSummary: Boolean(draft.showSummary),
-    showThreeNetOnCard: Boolean(draft.showThreeNetOnCard),
-    showPriceAndExpiry: Boolean(draft.showPriceAndExpiry),
-    cardDensity: draft.cardDensity === 'compact' ? 'compact' : 'comfortable',
-    blurOfflineCards: Boolean(draft.blurOfflineCards),
-    chartShowStats: Boolean(draft.chartShowStats),
-    chartAreaFill: Boolean(draft.chartAreaFill)
-  }, null, 2)
+  const txt = JSON.stringify(serializeThemeOptions(draft), null, 2)
   statusError.value = false
   try {
     await navigator.clipboard.writeText(txt)

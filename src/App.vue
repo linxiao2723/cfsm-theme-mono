@@ -1,5 +1,11 @@
 <template>
-  <div class="app-shell">
+  <div class="app-shell" @pointermove.passive="handleGlassPointerMove">
+    <div v-if="themeOptions.liquidGlass" class="liquid-ambient" aria-hidden="true">
+      <span class="liquid-orb liquid-orb-a"></span>
+      <span class="liquid-orb liquid-orb-b"></span>
+      <span class="liquid-orb liquid-orb-c"></span>
+      <span class="liquid-arc"></span>
+    </div>
     <header class="sticky-header">
       <div class="container header-inner">
         <div class="brand-group">
@@ -114,7 +120,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import TurnstileModal from './components/TurnstileModal.vue'
 import ThemeSettingsModal from './components/ThemeSettingsModal.vue'
 import { loadConfigOnce } from './utils/api.js'
@@ -125,6 +131,7 @@ import {
   lang,
   syncCustomBackgroundClass,
   sysConfig,
+  themeOptions,
   toggleDarkMode,
   toggleLanguage,
   wsLiveState
@@ -132,6 +139,30 @@ import {
 
 const settingsOpen = ref(false)
 const configError = ref('')
+let pointerRafId = 0
+let pendingPointer = null
+let reducedMotionMq = null
+
+function handleGlassPointerMove(e) {
+  if (!themeOptions.liquidGlass || e.pointerType === 'touch') return
+  if (reducedMotionMq?.matches) return
+  const card = e.target?.closest?.('.card, .summary-card')
+  if (!card) return
+  pendingPointer = { card, x: e.clientX, y: e.clientY }
+  if (pointerRafId) return
+  pointerRafId = requestAnimationFrame(() => {
+    pointerRafId = 0
+    const next = pendingPointer
+    pendingPointer = null
+    if (!next || !next.card.isConnected) return
+    const rect = next.card.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
+    const mx = Math.max(0, Math.min(100, ((next.x - rect.left) / rect.width) * 100))
+    const my = Math.max(0, Math.min(100, ((next.y - rect.top) / rect.height) * 100))
+    next.card.style.setProperty('--glass-mx', `${mx.toFixed(1)}%`)
+    next.card.style.setProperty('--glass-my', `${my.toFixed(1)}%`)
+  })
+}
 
 const hasWorkersUpdate = computed(() => {
   return sysConfig.authorization === true && isNewerVersion(sysConfig.last_workers_version, sysConfig.version)
@@ -200,20 +231,38 @@ async function loadSiteConfig() {
 }
 
 onMounted(() => {
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)')
+  }
   syncCustomBackgroundClass()
   loadSiteConfig()
+})
+
+onBeforeUnmount(() => {
+  if (pointerRafId) {
+    cancelAnimationFrame(pointerRafId)
+    pointerRafId = 0
+  }
+  pendingPointer = null
 })
 </script>
 
 <style scoped>
 .app-shell {
+  position: relative;
   min-height: 100vh;
   display: flex;
   flex-direction: column;
   background: transparent;
 }
 .app-body {
+  position: relative;
+  z-index: 1;
   flex: 1;
+}
+.site-footer {
+  position: relative;
+  z-index: 1;
 }
 .brand-group {
   display: flex;

@@ -27,7 +27,8 @@ const DEFAULT_THEME_OPTIONS = {
   cardDensity: 'comfortable', // 'comfortable' | 'compact'
   blurOfflineCards: true,
   chartShowStats: true,
-  chartAreaFill: true
+  chartAreaFill: true,
+  liquidGlass: true
 }
 
 export const sysConfig = reactive({
@@ -153,6 +154,47 @@ function applyDarkClass(dark) {
   }
 }
 
+function applyLiquidGlassClass(enabled) {
+  if (typeof document !== 'undefined') {
+    document.documentElement.classList.toggle('liquid-glass', Boolean(enabled))
+  }
+}
+
+function getSavedThemeOptions() {
+  try {
+    const raw = localStorage.getItem(LOCAL_OPTS_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+export function serializeThemeOptions(source = themeOptions) {
+  const s = source || DEFAULT_THEME_OPTIONS
+  const parsedLiquid = parseBoolFlag(s.liquidGlass)
+  return {
+    viewMode: s.viewMode,
+    gridColumns: s.gridColumns,
+    showSummary: Boolean(s.showSummary),
+    showThreeNetOnCard: Boolean(s.showThreeNetOnCard),
+    showPriceAndExpiry: Boolean(s.showPriceAndExpiry),
+    cardDensity: s.cardDensity === 'compact' ? 'compact' : 'comfortable',
+    blurOfflineCards: Boolean(s.blurOfflineCards),
+    chartShowStats: Boolean(s.chartShowStats),
+    chartAreaFill: Boolean(s.chartAreaFill),
+    liquidGlass: parsedLiquid !== undefined ? parsedLiquid : Boolean(s.liquidGlass)
+  }
+}
+
+function applyMergedThemeOptions(backendOpts = {}, localOpts = {}) {
+  Object.assign(themeOptions, DEFAULT_THEME_OPTIONS, backendOpts, localOpts)
+  const parsedLiquid = parseBoolFlag(themeOptions.liquidGlass)
+  themeOptions.liquidGlass = parsedLiquid !== undefined ? parsedLiquid : true
+  applyLiquidGlassClass(themeOptions.liquidGlass)
+}
+
 function resolvePreferredDark(pref) {
   if (pref === 'dark') return true
   if (pref === 'light') return false
@@ -176,6 +218,7 @@ function resolvePreferredLang(pref) {
 if (typeof window !== 'undefined') {
   applyDarkClass(resolvePreferredDark(getSavedAppearance() || 'auto'))
   lang.value = resolvePreferredLang(getSavedLang() || 'auto')
+  applyMergedThemeOptions({}, getSavedThemeOptions())
   ensureColorSchemeListener()
 }
 
@@ -316,13 +359,7 @@ export function initThemeFromConfig(cfg) {
   const backendOpts = (cfg?.theme_options && typeof cfg.theme_options === 'object' && !Array.isArray(cfg.theme_options))
     ? cfg.theme_options
     : {}
-  let localOpts = {}
-  try {
-    const raw = localStorage.getItem(LOCAL_OPTS_KEY)
-    if (raw) localOpts = JSON.parse(raw)
-  } catch {}
-
-  Object.assign(themeOptions, DEFAULT_THEME_OPTIONS, backendOpts, localOpts)
+  applyMergedThemeOptions(backendOpts, getSavedThemeOptions())
 }
 
 export function toggleDarkMode() {
@@ -338,17 +375,9 @@ export function toggleLanguage() {
 
 export async function updateThemeOptions(patch, syncToBackend = false) {
   Object.assign(themeOptions, patch)
-  const plain = {
-    viewMode: themeOptions.viewMode,
-    gridColumns: themeOptions.gridColumns,
-    showSummary: Boolean(themeOptions.showSummary),
-    showThreeNetOnCard: Boolean(themeOptions.showThreeNetOnCard),
-    showPriceAndExpiry: Boolean(themeOptions.showPriceAndExpiry),
-    cardDensity: themeOptions.cardDensity === 'compact' ? 'compact' : 'comfortable',
-    blurOfflineCards: Boolean(themeOptions.blurOfflineCards),
-    chartShowStats: Boolean(themeOptions.chartShowStats),
-    chartAreaFill: Boolean(themeOptions.chartAreaFill)
-  }
+  const plain = serializeThemeOptions(themeOptions)
+  themeOptions.liquidGlass = plain.liquidGlass
+  applyLiquidGlassClass(plain.liquidGlass)
   try { localStorage.setItem(LOCAL_OPTS_KEY, JSON.stringify(plain)) } catch {}
   if (syncToBackend && sysConfig.authorization) {
     const res = await saveThemeOptions(plain, sysConfig)
@@ -365,5 +394,5 @@ export function resetLocalThemeOptions() {
   const backendOpts = (sysConfig.theme_options && typeof sysConfig.theme_options === 'object' && !Array.isArray(sysConfig.theme_options))
     ? sysConfig.theme_options
     : {}
-  Object.assign(themeOptions, DEFAULT_THEME_OPTIONS, backendOpts)
+  applyMergedThemeOptions(backendOpts)
 }
