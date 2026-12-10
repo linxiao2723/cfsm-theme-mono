@@ -281,7 +281,8 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
       el.querySelector('.card-name')?.textContent === 'QA Hidden' &&
       [...el.querySelectorAll('.region-pill')].some(pill => pill.textContent === 'Hidden'))`), true)
     assert.deepEqual(http(site).map(({ path }) => path), ['/api/config', '/api/servers'])
-    assert.deepEqual(http(remote).map(({ path }) => path), ['/api/servers', '/api/config'])
+    // The boot script prefetches each base's config before its server list.
+    assert.deepEqual(http(remote).map(({ path }) => path), ['/api/config', '/api/servers'])
     assert.ok([...http(site), ...http(remote)].every(({ authorization, token, credential, status }) =>
       authorization === bearer && token === null && credential === null && status === 200))
     assert.deepEqual(await browser.run('window.qaChallenges'), [])
@@ -308,7 +309,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
       'DevTools must not observe even an attempted HTTP request or WS with a credential')
   })
 
-  await t.test('a Turnstile-off primary discovers the Turnstile-on secondary only after its 403', async (t) => {
+  await t.test('a Turnstile-off primary challenges for the Turnstile-on secondary after its 403', async (t) => {
     const remote = await mockSite(t, {
       turnstile: true, hostname: 'localhost', config: { turnstile_site_key: 'secondary-qa-key' },
       node: makeNode({ id: 'east', name: 'QA Remote', sort_order: 30 })
@@ -316,10 +317,12 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     const site = await mockSite(t, { assets })
     await opened(t, browser, site, { bases: [site.origin, remote.origin] }, remote)
     await browser.wait('!!document.querySelector("#qa-turnstile")', 'secondary Turnstile prompt')
+    // Boot config prefetch learns the secondary Turnstile site key up front,
+    // so the 403 goes straight to the challenge without a discovery fetch.
     assert.deepEqual(records(http(remote)), [
-      ['/api/servers', 403, null, null], ['/api/config', 200, null, null]
+      ['/api/config', 200, null, null], ['/api/servers', 403, null, null]
     ])
-    assert.equal(http(remote)[1].verified, false)
+    assert.equal(http(remote)[0].verified, false)
     const secondaryCache = `${verifiedKey}::${remote.origin}`
     assert.equal(await browser.run(storage(secondaryCache)), null)
     await challenge(browser, 1, null, 'secondary-qa-key')
@@ -362,6 +365,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await dashboard(browser, site, ['edge-1', 'hidden-2'])
     await detail(browser, site)
     await browser.click('button[title="Theme Settings"]')
+    await browser.wait('!!document.querySelector(".modal-box button")', 'settings modal chunk loaded')
     await browser.click('.modal-box button', '3')
     await browser.click('.modal-box button', 'Save to Server')
     await browser.wait('document.querySelector(".modal-box")?.textContent.includes("Saved to server theme_options.")', 'theme save acknowledgement')
@@ -408,6 +412,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await dashboard(browser, site, ['edge-1', 'hidden-2'])
     await browser.click('button[title="Theme Settings"]')
     const settings = '.modal-backdrop:not(.turnstile-backdrop) .modal-box'
+    await browser.wait(`!!document.querySelector(${JSON.stringify(settings)})`, 'settings modal chunk loaded')
     const columns = `${settings} .opt-row:nth-of-type(3) .filter-pill.active`
     const summary = `${settings} input[type="checkbox"]`
     assert.equal(await browser.run(text(columns)), '4')
@@ -491,6 +496,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     assert.match(original[6], /blur\(/)
 
     await browser.click('button[title="Theme Settings"]')
+    await browser.wait('!!document.querySelector(".modal-box .opt-row button")', 'settings modal chunk loaded')
     await browser.click('.modal-box .opt-row button', 'Compact')
     for (const label of ['Blur Offline Metrics', 'Show Chart Min / Avg / Max', 'Chart Area Fill', 'Liquid Glass']) {
       assert.deepEqual(await browser.run(`(() => {

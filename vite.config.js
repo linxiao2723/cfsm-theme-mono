@@ -26,11 +26,18 @@ export default defineConfig(({ mode }) => ({
     assetsDir: 'assets',
     emptyOutDir: true,
     sourcemap: false,
+    // Native modulepreload is widely supported; skip the polyfill payload.
+    modulePreload: { polyfill: false },
     rollupOptions: {
       output: {
         entryFileNames: 'assets/[name]-[hash].js',
         chunkFileNames: 'assets/[name]-[hash].js',
-        assetFileNames: 'assets/[name]-[hash][extname]'
+        assetFileNames: 'assets/[name]-[hash][extname]',
+        // Keep the framework in its own long-lived chunk so theme updates
+        // only invalidate the much smaller app chunk in browser caches.
+        manualChunks: {
+          vendor: ['vue', 'vue-router']
+        }
       }
     }
   }

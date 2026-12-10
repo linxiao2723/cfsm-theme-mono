@@ -31,6 +31,8 @@
           <button
             class="btn header-btn"
             @click="settingsOpen = true"
+            @pointerenter="preloadSettings"
+            @focus="preloadSettings"
             :title="lang === 'zh' ? '主题设置' : 'Theme Settings'"
           >
             <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -115,14 +117,17 @@
     </footer>
 
     <TurnstileModal :lang="lang" :is-dark="isDark" />
-    <ThemeSettingsModal :open="settingsOpen" :lang="lang" @close="settingsOpen = false" />
+    <ThemeSettingsModal v-if="settingsOpen" :open="settingsOpen" :lang="lang" @close="settingsOpen = false" />
   </div>
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import TurnstileModal from './components/TurnstileModal.vue'
-import ThemeSettingsModal from './components/ThemeSettingsModal.vue'
+
+// Settings are only opened on demand, so keep the modal out of the
+// first-paint bundle and load its chunk on first open.
+const ThemeSettingsModal = defineAsyncComponent(() => import('./components/ThemeSettingsModal.vue'))
 import { loadConfigOnce } from './utils/api.js'
 import { isNewerVersion } from './utils/format.js'
 import {
@@ -139,6 +144,10 @@ import {
 
 const settingsOpen = ref(false)
 const configError = ref('')
+
+function preloadSettings() {
+  import('./components/ThemeSettingsModal.vue').catch(() => {})
+}
 let pointerRafId = 0
 let pendingPointer = null
 let reducedMotionMq = null
