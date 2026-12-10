@@ -9,10 +9,215 @@
   <meta name="csp-api" content="" />
   <meta name="csp-static" content="" />
   <title>Server Monitor</title>
-  <script type="module" crossorigin src="./assets/index-CiyuCk9z.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-DKLuog9C.css">
+  <script>
+    // Boot fast path: apply the saved theme before first paint and start the
+    // config/servers requests while the JS bundle is still downloading.
+    // src/utils/api.js consumes successful results from window.__cfsmEarlyBoot
+    // and falls back to its normal auth/Turnstile flow for anything else.
+    (function () {
+      try {
+        var root = document.documentElement
+        var appearance = ''
+        try { appearance = localStorage.getItem('cfsm_mono_appearance') || '' } catch (e) {}
+        var dark = appearance === 'dark' ||
+          (appearance !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
+        root.classList.toggle('dark', !!dark)
+        var liquid = true
+        try {
+          var opts = JSON.parse(localStorage.getItem('cfsm_mono_theme_options') || '{}')
+          if (opts && typeof opts === 'object') {
+            var v = opts.liquidGlass
+            if (v === false || v === 'false' || v === '0' || v === 0) liquid = false
+          }
+        } catch (e) {}
+        root.classList.toggle('liquid-glass', liquid)
+      } catch (e) {}
+
+      try {
+        var meta = document.querySelector('meta[name="apiBase"]') || document.querySelector('meta[name="api-base"]')
+        var raw = meta ? (meta.getAttribute('content') || '') : ''
+        function normalize(value) {
+          value = (value || '').trim()
+          if (!/^https?:\/\//i.test(value)) return ''
+          try {
+            var url = new URL(value)
+            if (url.username || url.password || url.search || url.hash) return ''
+            return url.origin + url.pathname.replace(/\/+$/, '')
+          } catch (e) { return '' }
+        }
+        var bases = raw.split(',').map(normalize).filter(Boolean)
+        if (!bases.length) bases = [window.location.origin.replace(/\/+$/, '')]
+        bases = bases.filter(function (base, index) { return bases.indexOf(base) === index })
+
+        bases.forEach(function (base) {
+          try {
+            var origin = new URL(base).origin
+            if (origin !== window.location.origin) {
+              var link = document.createElement('link')
+              link.rel = 'preconnect'
+              link.href = origin
+              link.crossOrigin = 'use-credentials'
+              document.head.appendChild(link)
+            }
+          } catch (e) {}
+        })
+
+        function isSecure(base) {
+          try {
+            var url = new URL(base)
+            if (url.protocol === 'https:') return true
+            if (url.protocol !== 'http:') return false
+            return ('http://' + url.host) === window.location.origin ||
+              ['localhost', '127.0.0.1', '[::1]'].indexOf(url.hostname) >= 0
+          } catch (e) { return false }
+        }
+        function verifiedKey(base) {
+          return window.location.origin.replace(/\/+$/, '') === base
+            ? 'cfsm_turnstile_verified'
+            : 'cfsm_turnstile_verified::' + base
+        }
+        var jwt = ''
+        try { jwt = localStorage.getItem('jwt_token') || '' } catch (e) {}
+
+        var requests = {}
+        var controllers = {}
+        function doFetch(base, path) {
+          var sendCredentials = isSecure(base)
+          var headers = {}
+          if (sendCredentials && jwt) headers.Authorization = 'Bearer ' + jwt
+          if (sendCredentials) {
+            try {
+              var verified = localStorage.getItem(verifiedKey(base)) || ''
+              if (verified) headers['X-Turnstile-Verified'] = verified
+            } catch (e) {}
+          }
+          var controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+          if (controller) controllers[base + path] = controller
+          return fetch(base + path, {
+            method: 'GET',
+            headers: headers,
+            credentials: sendCredentials ? 'include' : 'omit',
+            signal: controller ? controller.signal : undefined
+          }).then(function (res) {
+            return res.text().then(function (text) {
+              var data = null
+              try { data = text ? JSON.parse(text) : null } catch (e) { data = text }
+              return { status: res.status, data: data }
+            })
+          }).catch(function () { return { status: 0, data: null } })
+        }
+        function start(base, path) {
+          requests[base + path] = doFetch(base, path)
+        }
+
+        // Servers are requested only after that base's config confirms the
+        // list may be shown (public or authorized, Turnstile satisfied).
+        // The chain still runs while the bundle downloads, and it preserves
+        // the config-first ordering the app relies on for private sites.
+        function mayFetchServers(result) {
+          if (!result || result.status !== 200 || !result.data || typeof result.data !== 'object') return false
+          var cfg = result.data.data && typeof result.data.data === 'object' ? result.data.data : result.data
+          var isPublic = cfg.is_public === true || cfg.is_public === 'true'
+          if (!isPublic && cfg.authorization !== true) return false
+          var turnstileEnabled = cfg.turnstile_enabled === true || cfg.turnstile_enabled === 'true'
+          return !turnstileEnabled || cfg.verified === true
+        }
+        var isDetailRoute = /^#\/server\//.test(window.location.hash || '')
+        bases.forEach(function (base) {
+          start(base, '/api/config')
+          if (!isDetailRoute) {
+            // Register the chained promise immediately so the app can await
+            // it even before the config response lands.
+            requests[base + '/api/servers'] = requests[base + '/api/config'].then(function (result) {
+              var cancelled = window.__cfsmEarlyBoot && window.__cfsmEarlyBoot.cancelled
+              if (cancelled && cancelled[base + '/api/servers']) return { status: 0, data: null }
+              return mayFetchServers(result) ? doFetch(base, '/api/servers') : { status: 0, data: null }
+            })
+          }
+        })
+        window.__cfsmEarlyBoot = { startedAt: Date.now(), bases: bases, requests: requests, controllers: controllers, cancelled: {} }
+      } catch (e) {}
+    })()
+  </script>
+  <style>
+    /* Critical first-paint styles: enough to render the boot skeleton with
+       the final layout metrics before the theme stylesheet arrives. */
+    html, body { margin: 0; padding: 0; }
+    body {
+      background-color: oklch(0.978 0 0);
+      color: oklch(0.16 0 0);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      min-height: 100vh;
+    }
+    html.dark body { background-color: oklch(0.13 0 0); color: oklch(0.97 0 0); }
+    .boot-header {
+      height: 56px;
+      border-bottom: 1px solid oklch(0 0 0 / 9%);
+      display: flex;
+      align-items: center;
+    }
+    html.dark .boot-header { border-bottom-color: oklch(1 0 0 / 11%); }
+    .boot-container { width: 100%; max-width: 1400px; margin: 0 auto; padding: 0 20px; box-sizing: border-box; }
+    .boot-brand { display: flex; align-items: center; gap: 8px; font-size: 15.5px; font-weight: 600; }
+    .boot-dot { width: 8px; height: 8px; border-radius: 50%; background: oklch(0.72 0.17 150); flex-shrink: 0; }
+    .boot-summary { height: 104px; margin-top: 16px; border-radius: 16px; }
+    .boot-toolbar { height: 34px; margin-top: 14px; border-radius: 10px; }
+    .boot-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 13px; margin-top: 14px; }
+    .boot-card { min-height: 210px; border-radius: 16px; padding: 16px; box-sizing: border-box; }
+    .boot-line { border-radius: 4px; }
+    .boot-shimmer {
+      background-color: oklch(1 0 0);
+      border: 1px solid oklch(0 0 0 / 9%);
+    }
+    html.dark .boot-shimmer { background-color: oklch(0.185 0 0); border-color: oklch(1 0 0 / 11%); }
+    .boot-line { background-color: oklch(0.935 0 0); }
+    html.dark .boot-line { background-color: oklch(0.255 0 0); }
+    @media (max-width: 1280px) { .boot-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    @media (max-width: 960px) { .boot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 640px) { .boot-grid { grid-template-columns: 1fr; } }
+    @media (prefers-reduced-motion: no-preference) {
+      .boot-shimmer { animation: boot-pulse 1.6s ease-in-out infinite; }
+      @keyframes boot-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
+    }
+  </style>
+  <script type="module" crossorigin src="./assets/index-B-xEx6Z-.js"></script>
+  <link rel="modulepreload" crossorigin href="./assets/vendor-C1JkXAyo.js">
+  <link rel="stylesheet" crossorigin href="./assets/index-CGDLRur0.css">
 </head>
 <body>
+  <div id="boot-skeleton" aria-hidden="true">
+    <div class="boot-header">
+      <div class="boot-container">
+        <div class="boot-brand"><span class="boot-dot"></span><span>Server Monitor</span></div>
+      </div>
+    </div>
+    <div class="boot-container">
+      <div class="boot-summary boot-shimmer"></div>
+      <div class="boot-toolbar boot-shimmer"></div>
+      <div class="boot-grid">
+        <div class="boot-card boot-shimmer">
+          <div class="boot-line" style="height:16px;width:55%"></div>
+          <div class="boot-line" style="height:12px;width:40%;margin-top:10px"></div>
+          <div class="boot-line" style="height:80px;margin-top:14px"></div>
+        </div>
+        <div class="boot-card boot-shimmer">
+          <div class="boot-line" style="height:16px;width:55%"></div>
+          <div class="boot-line" style="height:12px;width:40%;margin-top:10px"></div>
+          <div class="boot-line" style="height:80px;margin-top:14px"></div>
+        </div>
+        <div class="boot-card boot-shimmer">
+          <div class="boot-line" style="height:16px;width:55%"></div>
+          <div class="boot-line" style="height:12px;width:40%;margin-top:10px"></div>
+          <div class="boot-line" style="height:80px;margin-top:14px"></div>
+        </div>
+        <div class="boot-card boot-shimmer">
+          <div class="boot-line" style="height:16px;width:55%"></div>
+          <div class="boot-line" style="height:12px;width:40%;margin-top:10px"></div>
+          <div class="boot-line" style="height:80px;margin-top:14px"></div>
+        </div>
+      </div>
+    </div>
+  </div>
   <div id="app"></div>
 </body>
 </html>
