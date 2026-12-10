@@ -17,6 +17,8 @@
           :alt="countryCode"
           class="flag-icon"
           loading="lazy"
+          decoding="async"
+          fetchpriority="low"
           @error="flagBroken = true"
         />
         <span class="card-name" :title="displayServer.name">{{ displayServer.name || displayServer.id }}</span>
@@ -38,6 +40,8 @@
           alt=""
           class="os-icon"
           loading="lazy"
+          decoding="async"
+          fetchpriority="low"
           @error="osBroken = true"
         />
         <span class="os-text">{{ osSummary }}</span>

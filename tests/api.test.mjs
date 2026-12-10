@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  fetchServerDetail, fetchServerHistory, fetchServers, getCachedConfig, getSiteConfig, loadConfigOnce, resetConfigCache, saveThemeOptions
+  clearServersSnapshot, fetchServerDetail, fetchServerHistory, fetchServers, getCachedConfig, getSiteConfig,
+  loadConfigOnce, loadServersSnapshot, resetConfigCache, saveThemeOptions
 } from '../src/utils/api.js'
 import { apiFetch, exchangeTurnstileToken, resetAuthRedirectGuard } from '../src/utils/http.js'
 import { browserGlobals } from './helpers/fixtures.mjs'
@@ -255,4 +256,76 @@ test('saveThemeOptions rejects non-plain objects without HTTP and POSTs plain ob
     })
   }
   assert.deepEqual(getCachedConfig().theme_options, { gridColumns: 3 })
+})
+
+test('early boot results are consumed once for config and servers without extra requests', async (t) => {
+  const site = await mockSite(t)
+  installApi(t, [site])
+  const node = makeNode({ id: 'early-node' })
+  window.__cfsmEarlyBoot = {
+    startedAt: Date.now(),
+    bases: [site.origin],
+    requests: {
+      [`${site.origin}/api/config`]: Promise.resolve({
+        status: 200,
+        data: { data: { is_public: true, authorization: false, turnstile_enabled: false, verified: true, site_title: 'Early' } }
+      }),
+      [`${site.origin}/api/servers`]: Promise.resolve({
+        status: 200,
+        data: { data: { servers: [node], stats: { total: 1, online: 1 }, regionStats: {}, latestReportUpdates: [], sysConfig: {} } }
+      })
+    }
+  }
+
+  const cfg = await loadConfigOnce()
+  assert.equal(cfg.site_title, 'Early')
+  const result = await fetchServers(cfg)
+  assert.deepEqual(result.servers.map(({ id }) => id), ['early-node'])
+  assert.deepEqual(site.trace, [], 'early results must not trigger network requests')
+
+  await fetchServers(cfg)
+  assert.deepEqual(site.trace.map(({ path }) => path), ['/api/servers'], 'an early result is consumed at most once')
+})
+
+test('failed early boot results fall back to the normal request flow', async (t) => {
+  const site = await mockSite(t)
+  installApi(t, [site])
+  window.__cfsmEarlyBoot = {
+    startedAt: Date.now(),
+    bases: [site.origin],
+    requests: {
+      [`${site.origin}/api/config`]: Promise.resolve({ status: 403, data: { error: 'Verification required' } }),
+      [`${site.origin}/api/servers`]: Promise.resolve({ status: 0, data: null })
+    }
+  }
+
+  const cfg = await loadConfigOnce()
+  assert.equal(cfg.site_title, 'QA Monitor')
+  const result = await fetchServers(cfg)
+  assert.equal(result.servers.length, 1)
+  assert.deepEqual(site.trace.map(({ path }) => path), ['/api/config', '/api/servers'])
+})
+
+test('servers snapshot round-trips and private snapshots require a stored login', async (t) => {
+  const site = await mockSite(t)
+  const { storage } = installApi(t, [site])
+  const cfg = await loadConfigOnce()
+  await fetchServers(cfg)
+
+  const snapshot = loadServersSnapshot()
+  assert.ok(snapshot, 'a complete fetch saves a snapshot')
+  assert.equal(snapshot.servers.length, 1)
+  assert.equal(snapshot.isPublic, true)
+
+  const key = 'cfsm_mono_servers_snapshot_v1'
+  storage.set(key, JSON.stringify({ ...snapshot, isPublic: false }))
+  assert.equal(loadServersSnapshot(), null, 'private snapshot without a login token is not painted')
+  assert.equal(storage.has(key), false, 'the unusable private snapshot is cleared')
+
+  storage.set('jwt_token', jwt)
+  storage.set(key, JSON.stringify({ ...snapshot, isPublic: false }))
+  assert.ok(loadServersSnapshot(), 'private snapshot paints while a login token is stored')
+
+  clearServersSnapshot()
+  assert.equal(loadServersSnapshot(), null)
 })

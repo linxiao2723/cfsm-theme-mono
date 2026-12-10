@@ -148,8 +148,9 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import SummaryStrip from '../components/SummaryStrip.vue'
 import ServerCard from '../components/ServerCard.vue'
-import { fetchServers, getSiteConfig, loadConfigOnce, loadSiteConfigOnce } from '../utils/api.js'
-import { CFSMWebSocketClient, extractSampleMetrics, mergeServerMetrics } from '../utils/ws.js'
+import { fetchServers, getSiteConfig, loadConfigOnce, loadServersSnapshot, loadSiteConfigOnce, saveServersSnapshot } from '../utils/api.js'
+import { preloadServerDetail } from '../router/index.js'
+import { extractSampleMetrics, mergeServerMetrics } from '../utils/metrics.js'
 import { formatBytes, formatSpeed, formatUptime, isServerOnline, normalizeTimestamp, pct, toNum } from '../utils/format.js'
 import {
   getRuntimeSysConfig,
@@ -535,6 +536,24 @@ function disconnectAllWs() {
   }
 }
 
+// The WebSocket client is loaded on demand: it is only needed after the
+// first list render, so it stays out of the first-paint bundle.
+let wsClientCtor = null
+let wsClientCtorPromise = null
+function loadWsClientCtor() {
+  if (wsClientCtor) return Promise.resolve(wsClientCtor)
+  wsClientCtorPromise ??= import('../utils/ws.js')
+    .then((mod) => {
+      wsClientCtor = mod.CFSMWebSocketClient
+      return wsClientCtor
+    })
+    .catch((error) => {
+      wsClientCtorPromise = null
+      throw error
+    })
+  return wsClientCtorPromise
+}
+
 function connectAllWs(byBaseIds) {
   disconnectAllWs()
   const connectToken = wsConnectVersion
@@ -542,11 +561,18 @@ function connectAllWs(byBaseIds) {
   hiddenWhileTimedOut = false
   if (isUnmounted || document.hidden || !byBaseIds) return
 
-  const openClientForBase = (apiBase, ids, siteCfg) => {
+  const openClientForBase = async (apiBase, ids, siteCfg) => {
     if (isUnmounted || document.hidden || wsTimedOut.value || connectToken !== wsConnectVersion) return
     const timeoutMinutes = Number(
       siteCfg?.frontend_ws_timeout_minutes ?? sysConfig.frontend_ws_timeout_minutes ?? 0
     )
+    let CFSMWebSocketClient
+    try {
+      CFSMWebSocketClient = await loadWsClientCtor()
+    } catch {
+      return
+    }
+    if (isUnmounted || document.hidden || wsTimedOut.value || connectToken !== wsConnectVersion) return
     const client = new CFSMWebSocketClient({
       apiBase,
       scope: 'all',
@@ -595,6 +621,45 @@ function connectAllWs(byBaseIds) {
   }
 }
 
+function applyServersResult(res, { connectWs = true } = {}) {
+  mergeRuntimeSysConfig(res.sysConfig)
+  if (res.sysConfigByBase) {
+    setSiteSysConfigs(res.sysConfigByBase)
+  }
+  const snapNow = Date.now()
+  nowTick.value = snapNow
+  servers.value = res.servers
+  initAppliedFieldTimestamps(res.servers)
+  lastByBaseIds = res.byBaseIds || null
+  baselineStats = res.stats ? { ...res.stats } : null
+  baselineOnlineMap = new Map(
+    res.servers.map((s) => [serverKey(s._apiBase, s.id), isServerOnline(s, snapNow)])
+  )
+  cumulativeRxDelta = 0
+  cumulativeTxDelta = 0
+  stats.value = res.stats ? { ...res.stats } : null
+  reconcileStats(snapNow)
+  recordSpeedPoint(snapNow)
+  if (connectWs && !document.hidden && !wsTimedOut.value) {
+    connectAllWs(res.byBaseIds)
+    startClock()
+  }
+}
+
+let detailPreloadScheduled = false
+function scheduleDetailPreload() {
+  if (detailPreloadScheduled || isUnmounted) return
+  detailPreloadScheduled = true
+  const preload = () => {
+    if (!isUnmounted) preloadServerDetail().catch(() => {})
+  }
+  if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+    window.requestIdleCallback(preload, { timeout: 3000 })
+  } else {
+    setTimeout(preload, 1500)
+  }
+}
+
 function reloadAll() {
   if (isUnmounted) return Promise.resolve()
   if (inFlightReload) return inFlightReload
@@ -604,41 +669,34 @@ function reloadAll() {
   errorMsg.value = ''
   partialWarning.value = ''
 
+  // Paint the last known node list immediately on a cold open; the fresh
+  // fetch below replaces it and only then connects WebSocket.
+  if (servers.value.length === 0) {
+    const snapshot = loadServersSnapshot()
+    if (snapshot) {
+      applyServersResult(snapshot, { connectWs: false })
+    }
+  }
+
   const task = (async () => {
     try {
+      // Config still resolves first (private/Turnstile ordering), but both
+      // requests were already started by the boot script in index.html, so
+      // fetchServers usually just consumes the early servers result.
       const cfg = await loadConfigOnce()
       if (isUnmounted || myVersion !== loadVersion) return
       const res = await fetchServers(cfg)
       if (isUnmounted || myVersion !== loadVersion) return
 
-      mergeRuntimeSysConfig(res.sysConfig)
-      if (res.sysConfigByBase) {
-        setSiteSysConfigs(res.sysConfigByBase)
-      }
-      const snapNow = Date.now()
-      nowTick.value = snapNow
-      servers.value = res.servers
-      initAppliedFieldTimestamps(res.servers)
-      lastByBaseIds = res.byBaseIds || null
-      baselineStats = res.stats ? { ...res.stats } : null
-      baselineOnlineMap = new Map(
-        res.servers.map((s) => [serverKey(s._apiBase, s.id), isServerOnline(s, snapNow)])
-      )
-      cumulativeRxDelta = 0
-      cumulativeTxDelta = 0
-      stats.value = res.stats ? { ...res.stats } : null
-      reconcileStats(snapNow)
+      applyServersResult(res)
+      saveServersSnapshot(res, cfg)
 
       if (Array.isArray(res.errors) && res.errors.length > 0) {
         partialWarning.value = lang.value === 'zh'
           ? `部分站点数据加载失败（${res.errors.length} 个），已展示其余可用节点。`
           : `Failed to load ${res.errors.length} site(s); showing available nodes.`
       }
-      recordSpeedPoint(snapNow)
-      if (!document.hidden && !wsTimedOut.value) {
-        connectAllWs(res.byBaseIds)
-        startClock()
-      }
+      scheduleDetailPreload()
     } catch (err) {
       if (isUnmounted || myVersion !== loadVersion || err?.redirecting) return
       errorMsg.value = err?.message || (lang.value === 'zh' ? '加载节点列表失败' : 'Failed to load servers')

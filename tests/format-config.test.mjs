@@ -11,7 +11,7 @@ import {
   getOsIconFile, getTrafficUsageBytes, hasEverReported, isNewerVersion, isServerOnline, normalizeTimestamp,
   parseProbeMetric, parseServerTags, parseTrafficLimitBytes, renewExpireDateIfNeeded
 } from '../src/utils/format.js'
-import { extractSampleMetrics, mergeServerMetrics } from '../src/utils/ws.js'
+import { extractSampleMetrics, mergeServerMetrics } from '../src/utils/metrics.js'
 import { browserGlobals, upstreamPublic } from './helpers/fixtures.mjs'
 
 test('server tags are trimmed, unique and in first-seen order for strings and arrays', () => {

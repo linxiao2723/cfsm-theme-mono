@@ -173,6 +173,7 @@ export async function apiFetch(apiBase, path, options = {}) {
     headers: requestHeaders,
     turnstileEnabled = false,
     discoverTurnstileOn403 = false,
+    challengeFirst = false,
     turnstileSiteKey = '',
     turnstileToken = '',
     sendTurnstileVerified = true,
@@ -199,9 +200,15 @@ export async function apiFetch(apiBase, path, options = {}) {
     ? base
     : null
   const sentRevision = verificationRevisions.get(verificationBase)
-  const sentVerified = sendCredentials && !turnstileToken && turnstileEnabled && sendTurnstileVerified
+  let sentVerified = sendCredentials && !turnstileToken && turnstileEnabled && sendTurnstileVerified
     ? getTurnstileVerified(base)
     : ''
+  if (challengeFirst && verificationBase !== null && !turnstileToken && !sentVerified) {
+    // Caller already knows this base refuses unverified requests (the
+    // speculative boot request got a 403): verify first, then send once.
+    const config = await ensureTurnstileVerified(base, turnstileSiteKey, { discover: !turnstileEnabled })
+    if (config && sendTurnstileVerified) sentVerified = getTurnstileVerified(base)
+  }
   if (sendCredentials && turnstileToken) {
     headers.set('X-Turnstile-Token', turnstileToken)
   } else if (sentVerified) {

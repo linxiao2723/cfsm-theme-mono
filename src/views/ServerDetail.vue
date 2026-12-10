@@ -343,7 +343,8 @@ import MeterBar from '../components/MeterBar.vue'
 import LineChart from '../components/LineChart.vue'
 import { fetchServerDetail, fetchServerHistory, getSiteConfig, loadConfigOnce, loadSiteConfigOnce } from '../utils/api.js'
 import { getApiOrigin, getPrimaryApiBase, resolveTrustedApiBase } from '../utils/config.js'
-import { CFSMWebSocketClient, extractSampleMetrics, mergeServerMetrics } from '../utils/ws.js'
+import { CFSMWebSocketClient } from '../utils/ws.js'
+import { extractSampleMetrics, mergeServerMetrics } from '../utils/metrics.js'
 import {
   formatBillingPrice,
   formatBytes,
