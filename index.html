@@ -110,30 +110,18 @@
           requests[base + path] = doFetch(base, path)
         }
 
-        // Servers are requested only after that base's config confirms the
-        // list may be shown (public or authorized, Turnstile satisfied).
-        // The chain still runs while the bundle downloads, and it preserves
-        // the config-first ordering the app relies on for private sites.
-        function mayFetchServers(result) {
-          if (!result || result.status !== 200 || !result.data || typeof result.data !== 'object') return false
-          var cfg = result.data.data && typeof result.data.data === 'object' ? result.data.data : result.data
-          var isPublic = cfg.is_public === true || cfg.is_public === 'true'
-          if (!isPublic && cfg.authorization !== true) return false
-          var turnstileEnabled = cfg.turnstile_enabled === true || cfg.turnstile_enabled === 'true'
-          return !turnstileEnabled || cfg.verified === true
-        }
+        // Config and servers start in parallel: on real deployments the
+        // config round-trip is often the slowest part of a cold open, and
+        // serializing the list behind it doubles the wait. The servers
+        // request is speculative only — the Worker still enforces auth and
+        // Turnstile server-side (401/403 with no data when access is not
+        // granted), and the app consumes a 200 result only after the
+        // config flow has confirmed access (redirect/challenge handling
+        // runs first), so nothing is shown earlier than before.
         var isDetailRoute = /^#\/server\//.test(window.location.hash || '')
         bases.forEach(function (base) {
           start(base, '/api/config')
-          if (!isDetailRoute) {
-            // Register the chained promise immediately so the app can await
-            // it even before the config response lands.
-            requests[base + '/api/servers'] = requests[base + '/api/config'].then(function (result) {
-              var cancelled = window.__cfsmEarlyBoot && window.__cfsmEarlyBoot.cancelled
-              if (cancelled && cancelled[base + '/api/servers']) return { status: 0, data: null }
-              return mayFetchServers(result) ? doFetch(base, '/api/servers') : { status: 0, data: null }
-            })
-          }
+          if (!isDetailRoute) start(base, '/api/servers')
         })
         window.__cfsmEarlyBoot = { startedAt: Date.now(), bases: bases, requests: requests, controllers: controllers, cancelled: {} }
       } catch (e) {}

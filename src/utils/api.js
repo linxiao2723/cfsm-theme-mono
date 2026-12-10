@@ -10,7 +10,7 @@ import {
   siteConfigsByBase
 } from './http.js'
 import { getApiBases, getPrimaryApiBase, resolveTrustedApiBase } from './config.js'
-import { extractSampleMetrics, mergeServerMetrics } from './ws.js'
+import { extractSampleMetrics, mergeServerMetrics } from './metrics.js'
 
 export const ALLOWED_HISTORY_HOURS = [0.167, 0.5, 1, 6, 12, 24, 48, 96, 168]
 const STAT_FIELDS = ['total', 'online', 'offline', 'globalSpeedIn', 'globalSpeedOut', 'globalNetRx', 'globalNetTx']
@@ -30,6 +30,11 @@ function unwrap(res) {
 // every other outcome falls back to the normal apiFetch flow so 401/403
 // handling, JWT clearing and Turnstile verification stay unchanged.
 const EARLY_MAX_AGE_MS = 60_000
+const earlyStatuses = new Map()
+
+export function peekEarlyStatus(apiBase, path) {
+  return earlyStatuses.get(`${getApiBaseKey(apiBase)}${path}`) ?? null
+}
 
 export async function takeEarlyResult(apiBase, path, waitMs = Infinity, { peek = false } = {}) {
   const early = globalThis.window?.__cfsmEarlyBoot
@@ -66,6 +71,7 @@ export async function takeEarlyResult(apiBase, path, waitMs = Infinity, { peek =
     } else {
       result = await entry
     }
+    if (result && typeof result.status === 'number') earlyStatuses.set(key, result.status)
     if (!result || result.status !== 200) return null
     if (!result.data || typeof result.data !== 'object') return null
     return result.data
@@ -305,13 +311,20 @@ function finiteNumber(value) {
  * GET /api/servers - Called once on Dashboard mount (or once on visibility recovery).
  * Supports single or multi-apiBase setups.
  */
+function earlyServersWaitMs() {
+  const startedAt = Number(globalThis.window?.__cfsmEarlyBoot?.startedAt) || 0
+  if (!startedAt) return 800
+  return Math.min(3000, Math.max(800, startedAt + 3000 - Date.now()))
+}
+
 export async function fetchServers(cfg) {
   const bases = [...new Set(getApiBases())]
   const results = await Promise.allSettled(bases.map(async (base) => {
-    // Bounded wait for the boot request: it normally settles while the
-    // bundle downloads, but a slow secondary config must not hold up the
-    // list (the fallback fetch below covers that case).
-    const earlyData = await takeEarlyResult(base, '/api/servers', 800)
+    // Bounded wait for the boot request, which starts in parallel with
+    // the config request: wait until 3s after boot (at least 800ms) so a
+    // slow-but-progressing boot response is not thrown away, while a hung
+    // one still falls back to a fresh fetch.
+    const earlyData = await takeEarlyResult(base, '/api/servers', earlyServersWaitMs())
     if (earlyData) return earlyData
     // If the boot config for a secondary base already landed, consume it so
     // Turnstile options (enabled + site key) are known without a discovery
@@ -319,7 +332,10 @@ export async function fetchServers(cfg) {
     if (!isPrimaryApiBase(base)) await consumeEarlySiteConfig(base, 0)
     return apiFetch(base, '/api/servers', {
       ...turnstileOptions(cfg, base),
-      ...authOptions(cfg, base)
+      ...authOptions(cfg, base),
+      // The speculative boot request already proved this base answers 403
+      // without verification; challenge first instead of probing again.
+      challengeFirst: peekEarlyStatus(base, '/api/servers') === 403
     })
   }))
 

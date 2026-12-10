@@ -208,6 +208,9 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await detail(browser, site)
     assert.deepEqual(records(http(site)), [
       ['/api/config', 200, null, null],
+      // Speculative boot list request, refused (403, no data) before the
+      // config-driven challenge exchange completes.
+      ['/api/servers', 403, null, null],
       ['/api/config', 200, 'qa-challenge-1', null],
       ['/api/servers', 200, null, 'qa-verified-1'],
       ['/api/server', 200, null, 'qa-verified-1'],
@@ -215,7 +218,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     ])
     await browser.click('.brand-btn')
     await dom(browser, '.card-name', 'QA Edge')
-    await until(() => http(site).length === 6 && http(site).at(-1).status === 200, 'return to dashboard')
+    await until(() => http(site).length === 7 && http(site).at(-1).status === 200, 'return to dashboard')
     const beforeReload = http(site).length
     const previousTimeOrigin = await browser.run('performance.timeOrigin')
     await browser.send('Page.reload', { ignoreCache: true })
@@ -249,12 +252,18 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
   })
 
   for (const turnstile of [false, true]) {
-    await t.test(`${turnstile ? 4 : 3}: private, Turnstile ${turnstile ? 'on' : 'off'}: anonymous redirects before challenge or list`, async (t) => {
+    await t.test(`${turnstile ? 4 : 3}: private, Turnstile ${turnstile ? 'on' : 'off'}: anonymous redirects; speculative list request is refused without data`, async (t) => {
       const site = await mockSite(t, { assets, isPublic: false, turnstile })
       await opened(t, browser, site)
       await admin(browser, site)
       assert.equal(await browser.run('sessionStorage.getItem("qa-challenge-renders")'), null)
-      assert.deepEqual(records(http(site)), [['/api/config', 200, null, null]])
+      // The boot script speculatively requests the list in parallel with
+      // config; the Worker refuses it (401, no data) and the config flow
+      // still redirects before anything is rendered or challenged.
+      assert.deepEqual(records(http(site)), [
+        ['/api/config', 200, null, null],
+        ['/api/servers', 401, null, null]
+      ])
       assert.deepEqual(ws(site), [])
     })
   }
@@ -281,7 +290,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
       el.querySelector('.card-name')?.textContent === 'QA Hidden' &&
       [...el.querySelectorAll('.region-pill')].some(pill => pill.textContent === 'Hidden'))`), true)
     assert.deepEqual(http(site).map(({ path }) => path), ['/api/config', '/api/servers'])
-    // The boot script prefetches each base's config before its server list.
+    // The boot script prefetches each base's config and server list in parallel.
     assert.deepEqual(http(remote).map(({ path }) => path), ['/api/config', '/api/servers'])
     assert.ok([...http(site), ...http(remote)].every(({ authorization, token, credential, status }) =>
       authorization === bearer && token === null && credential === null && status === 200))
@@ -317,8 +326,9 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     const site = await mockSite(t, { assets })
     await opened(t, browser, site, { bases: [site.origin, remote.origin] }, remote)
     await browser.wait('!!document.querySelector("#qa-turnstile")', 'secondary Turnstile prompt')
-    // Boot config prefetch learns the secondary Turnstile site key up front,
-    // so the 403 goes straight to the challenge without a discovery fetch.
+    // The speculative boot list request gets a 403; the boot config
+    // prefetch already learned the secondary Turnstile site key, so the
+    // app challenges first instead of probing the list again.
     assert.deepEqual(records(http(remote)), [
       ['/api/config', 200, null, null], ['/api/servers', 403, null, null]
     ])
@@ -371,7 +381,11 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await browser.wait('document.querySelector(".modal-box")?.textContent.includes("Saved to server theme_options.")', 'theme save acknowledgement')
     await browser.click('.modal-box button[aria-label="Close"]')
     assert.deepEqual(records(http(site)), [
-      ['/api/config', 200, null, null], ['/api/config', 200, 'qa-challenge-1', null],
+      ['/api/config', 200, null, null],
+      // Speculative boot list request, refused (403, no data) before the
+      // config-driven challenge exchange completes.
+      ['/api/servers', 403, null, null],
+      ['/api/config', 200, 'qa-challenge-1', null],
       ['/api/servers', 200, null, 'qa-verified-1'], ['/api/server', 200, null, 'qa-verified-1'],
       ['/api/history/all', 200, null, 'qa-verified-1'], ['/api/theme_options', 200, null, 'qa-verified-1']
     ])
@@ -443,7 +457,9 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     assert.equal(await browser.run(text(columns)), '3', 'reset must not restore the stale startup default of four columns')
     assert.equal(await browser.run(`document.querySelector(${JSON.stringify(summary)}).checked`), false, 'reset uses the acknowledged server normalization')
     assert.equal(await browser.run(storage('cfsm_mono_theme_options')), null)
-    assert.deepEqual(records(http(site).slice(3)), [
+    // Boot phase records: config, speculative servers (403), challenge
+    // exchange, servers (200) — the save flow starts after those four.
+    assert.deepEqual(records(http(site).slice(4)), [
       ['/api/theme_options', 403, null, 'qa-verified-1'],
       ['/api/config', 200, 'qa-challenge-2', null],
       ['/api/theme_options', 200, null, 'qa-verified-2']

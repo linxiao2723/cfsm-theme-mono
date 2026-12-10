@@ -150,7 +150,7 @@ import SummaryStrip from '../components/SummaryStrip.vue'
 import ServerCard from '../components/ServerCard.vue'
 import { fetchServers, getSiteConfig, loadConfigOnce, loadServersSnapshot, loadSiteConfigOnce, saveServersSnapshot } from '../utils/api.js'
 import { preloadServerDetail } from '../router/index.js'
-import { CFSMWebSocketClient, extractSampleMetrics, mergeServerMetrics } from '../utils/ws.js'
+import { extractSampleMetrics, mergeServerMetrics } from '../utils/metrics.js'
 import { formatBytes, formatSpeed, formatUptime, isServerOnline, normalizeTimestamp, pct, toNum } from '../utils/format.js'
 import {
   getRuntimeSysConfig,
@@ -536,6 +536,24 @@ function disconnectAllWs() {
   }
 }
 
+// The WebSocket client is loaded on demand: it is only needed after the
+// first list render, so it stays out of the first-paint bundle.
+let wsClientCtor = null
+let wsClientCtorPromise = null
+function loadWsClientCtor() {
+  if (wsClientCtor) return Promise.resolve(wsClientCtor)
+  wsClientCtorPromise ??= import('../utils/ws.js')
+    .then((mod) => {
+      wsClientCtor = mod.CFSMWebSocketClient
+      return wsClientCtor
+    })
+    .catch((error) => {
+      wsClientCtorPromise = null
+      throw error
+    })
+  return wsClientCtorPromise
+}
+
 function connectAllWs(byBaseIds) {
   disconnectAllWs()
   const connectToken = wsConnectVersion
@@ -543,11 +561,18 @@ function connectAllWs(byBaseIds) {
   hiddenWhileTimedOut = false
   if (isUnmounted || document.hidden || !byBaseIds) return
 
-  const openClientForBase = (apiBase, ids, siteCfg) => {
+  const openClientForBase = async (apiBase, ids, siteCfg) => {
     if (isUnmounted || document.hidden || wsTimedOut.value || connectToken !== wsConnectVersion) return
     const timeoutMinutes = Number(
       siteCfg?.frontend_ws_timeout_minutes ?? sysConfig.frontend_ws_timeout_minutes ?? 0
     )
+    let CFSMWebSocketClient
+    try {
+      CFSMWebSocketClient = await loadWsClientCtor()
+    } catch {
+      return
+    }
+    if (isUnmounted || document.hidden || wsTimedOut.value || connectToken !== wsConnectVersion) return
     const client = new CFSMWebSocketClient({
       apiBase,
       scope: 'all',
