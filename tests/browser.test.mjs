@@ -391,7 +391,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     ])
     assert.deepEqual(http(site).find(({ method }) => method === 'POST').body, { theme_options: {
       viewMode: 'grid', gridColumns: 3, showSummary: true, showThreeNetOnCard: true, showPriceAndExpiry: true,
-      cardDensity: 'comfortable', blurOfflineCards: true, chartShowStats: true, chartAreaFill: true, liquidGlass: true
+      cardDensity: 'comfortable', blurOfflineCards: true, chartShowStats: true, chartAreaFill: true, liquidGlass: true, glassMode: 'enhanced'
     } })
     assert.deepEqual(ws(site).map(({ status, query, cookie }) => [status, query, cookie]), [
       [101, { subscribe: 'all' }, true], [101, { subscribe: 'edge-1' }, true]
@@ -514,7 +514,8 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await browser.click('button[title="Theme Settings"]')
     await browser.wait('!!document.querySelector(".modal-box .opt-row button")', 'settings modal chunk loaded')
     await browser.click('.modal-box .opt-row button', 'Compact')
-    for (const label of ['Blur Offline Metrics', 'Show Chart Min / Avg / Max', 'Chart Area Fill', 'Liquid Glass']) {
+    await browser.click('.modal-box button', 'Off')
+    for (const label of ['Blur Offline Metrics', 'Show Chart Min / Avg / Max', 'Chart Area Fill']) {
       assert.deepEqual(await browser.run(`(() => {
         const row = [...document.querySelectorAll('.modal-box label.opt-row')]
           .find(el => el.firstElementChild.textContent.trim() === ${JSON.stringify(label)});
@@ -528,7 +529,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     assert.deepEqual(post.map(({ path, status, authorization, body }) => [path, status, authorization, body]), [
       ['/api/theme_options', 200, bearer, { theme_options: {
         viewMode: 'grid', gridColumns: 4, showSummary: true, showThreeNetOnCard: true, showPriceAndExpiry: true,
-        cardDensity: 'compact', blurOfflineCards: false, chartShowStats: false, chartAreaFill: false, liquidGlass: false
+        cardDensity: 'compact', blurOfflineCards: false, chartShowStats: false, chartAreaFill: false, liquidGlass: false, glassMode: 'off'
       } }]
     ])
     assert.deepEqual(await cardAppearance(), [true, true, false, 'none', false, false, 'none'])
@@ -544,6 +545,70 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     assert.ok(await browser.run(`document.querySelectorAll('${cpuChart} .chart-svg polyline').length > 0`))
     assert.equal(await browser.run(`document.querySelectorAll('${cpuChart} .chart-stats, ${cpuChart} .chart-svg path[fill^="url("]').length`), 0,
       'chart keeps its lines but not its stats or gradient fill')
+  })
+
+  await t.test('glass modes preview, cancel, save locally and reset to the legacy site preference', async (t) => {
+    const site = await mockSite(t, { assets, config: { theme_options: { liquidGlass: false } } })
+    await opened(t, browser, site)
+    await dashboard(browser, site)
+    const mode = 'document.documentElement.dataset.glass'
+    assert.equal(await browser.run(mode), 'off')
+    const open = async () => {
+      await browser.click('button[title="Theme Settings"]')
+      await browser.wait('!!document.querySelector(".modal-box .opt-row button")', 'preferences')
+    }
+    await open()
+    await browser.click('.modal-box button', 'Enhanced')
+    await browser.wait('getComputedStyle(document.querySelector(".header-inner")).backdropFilter.includes("url(")', 'optical backdrop')
+    const knob = await browser.run(`(async () => {
+      const box = document.querySelector('.modal-box')
+      await Promise.all(box.getAnimations().map(animation => animation.finished))
+      const input = box.querySelector('.switch input')
+      input.scrollIntoView({ block: 'center' })
+      const r = input.getBoundingClientRect()
+      return { left: r.left + 8, right: r.right - 8, y: r.top + r.height / 2 }
+    })()`)
+    for (const [type, x] of [['mousePressed', knob.right], ['mouseMoved', knob.left], ['mouseReleased', knob.left]]) {
+      await browser.send('Input.dispatchMouseEvent', {
+        type, x, y: knob.y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1
+      })
+    }
+    assert.equal(await browser.run(`document.querySelector('.switch input').checked`), false)
+    await browser.click('.modal-box [aria-label="Close"]')
+    assert.equal(await browser.run(mode), 'off')
+    assert.equal(await browser.run(`document.querySelectorAll('filter[id^="mono-lens-"]').length`), 0)
+    await open()
+    assert.equal(await browser.run(`document.querySelector('.switch input').checked`), true)
+    await browser.click('.modal-box button', 'Standard')
+    await browser.click('.modal-box button', 'Apply Locally')
+    await browser.click('.modal-box [aria-label="Close"]')
+    assert.equal(await browser.run(mode), 'standard')
+    assert.equal(await browser.run(`JSON.parse(${storage('cfsm_mono_theme_options')}).glassMode`), 'standard')
+    await open()
+    await browser.click('.modal-box button', 'Reset Default')
+    assert.equal(await browser.run(mode), 'off')
+    assert.deepEqual(http(site).map(({ path }) => path), ['/api/config', '/api/servers'])
+  })
+
+  await t.test('dragging the time lens requests only the committed range', async (t) => {
+    const site = await mockSite(t, { assets })
+    await opened(t, browser, site)
+    await dashboard(browser, site)
+    await detail(browser, site)
+    const [start, middle, end] = await browser.run(`Array.from(document.querySelectorAll('.range-scroll button'), el => {
+      const r = el.getBoundingClientRect()
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+    })`)
+    const mouse = (type, pos) => browser.send('Input.dispatchMouseEvent', {
+      type, ...pos, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1
+    })
+    await mouse('mousePressed', start)
+    await mouse('mouseMoved', middle)
+    await mouse('mouseMoved', end)
+    await mouse('mouseReleased', end)
+    await dom(browser, '.range-scroll .active', '1h')
+    await until(() => http(site).filter(({ path }) => path === '/api/history/all').length === 2, 'history loaded')
+    assert.deepEqual(http(site).filter(({ path }) => path === '/api/history/all').map(r => r.query.hours), ['0.167', '1'])
   })
 
   await t.test('liquid glass enables ambient light field, pointer specular glint, and dark mode toggle', async (t) => {

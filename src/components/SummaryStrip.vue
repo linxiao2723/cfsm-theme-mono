@@ -1,7 +1,7 @@
 <template>
   <section class="summary-grid" aria-label="Cluster Summary">
     <!-- 1. Nodes (uses /api/servers stats directly) -->
-    <div class="summary-card">
+    <div v-lens.light class="summary-card">
       <div class="summary-label">
         <span class="label-with-icon">
           <svg class="sum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -22,7 +22,7 @@
     </div>
 
     <!-- 2. Busiest Node -->
-    <div class="summary-card">
+    <div v-lens.light class="summary-card">
       <div class="summary-label">
         <span class="label-with-icon">
           <svg class="sum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -45,7 +45,7 @@
     </div>
 
     <!-- 3. Total Traffic -->
-    <div class="summary-card">
+    <div v-lens.light class="summary-card">
       <div class="summary-label">
         <span class="label-with-icon">
           <svg class="sum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -61,7 +61,7 @@
     </div>
 
     <!-- 4. Live Network Speed + Sparkline -->
-    <div class="summary-card">
+    <div v-lens.light class="summary-card">
       <div class="summary-label">
         <span class="label-with-icon">
           <svg class="sum-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

@@ -5,7 +5,7 @@
 ## 特性概览
 
 - **极简黑白灰单色设计（OKLCH）**：圆角卡片、1px 细边框、等宽数字（`tabular-nums`），仅在在线绿点与离线微红遮罩上使用语义色，支持深浅色自动/手动切换。
-- **液态玻璃效果（Liquid Glass）**：默认开启单色液态玻璃材质，包含多层毛玻璃透视、菲涅尔高光边框、胶囊控件、内嵌凹槽指标区与鼠标微光随动；可在主题设置中一键切换经典单色或液态玻璃，并完美兼容自定义背景图。
+- **液态玻璃 V2**：主题设置可预览关闭、标准、增强三档。增强模式支持拖动分组、视图、时间范围、磁盘指标和设置开关。时间范围松手后才加载；图表与节点文字不经过折射滤镜。
 - **零轮询 & D1 额度友好**：主站配置在页面生命周期内缓存；列表按站点加载，实时数据走 WebSocket `batchUpdate`。页面隐藏时断开，回到前台后按当前视图补数据。支持 `frontend_ws_timeout_minutes` 限制单次连接。
 - **视口外冻结优化**：使用 `IntersectionObserver` 暂停屏幕外卡片的响应式更新，节点多时依然丝滑。
 - **公开与私有站点鉴权**：私有站未登录时先跳转 `/admin#/admin`；开启 Turnstile 时用一次性 token 换取可复用凭证，并按 Worker 分开缓存。公开站查询长历史收到 `401` 时不会清除登录状态或跳转。
@@ -25,6 +25,8 @@ npm run build:github-page
 
 ## 运行时配置
 
+`glassMode` 可选 `off`（经典单色）、`standard`（原版毛玻璃）、`enhanced`（默认）。兼容旧的 `liquidGlass` 布尔值，关闭过玻璃的访客会保留原偏好。系统减少动态效果时禁用弹性动画；减少透明度时关闭折射。支持的 Chromium 浏览器按需加载光学滤镜，其他浏览器保留基础材质和拖动交互。折射曲线改编自 [Glisse](https://github.com/0kzh/glisse)（MIT，Kelvin Zhang），许可见 `src/utils/optics.js`。
+
 同源部署不必设置 `API_BASE`。静态站可在 `.env` 中设置 `API_BASE`；构建会将其写入标准 `<meta name="apiBase" ...>`。多个 Worker origin 用英文逗号分隔，第一个为主站，旧版 `api-base` 标签仍可读取。也可通过 `.env` 设置 `TITLE`、`BACKGROUND_IMAGE`、`CSP_API` 和 `CSP_STATIC`。
 
 跨域部署时，每个 Worker 都需要设置 `CORS_ALLOWED_ORIGINS`，填入静态站或开发环境的 origin，用英文逗号分隔，不带路径或结尾斜杠。已登录 WebSocket 同源使用 `cfsm_auth` Cookie；跨域会在 URL 中携带 JWT，请使用 HTTPS。
@@ -42,4 +44,4 @@ npm run build:github-page
 
 ## 在 CF-Server-Monitor 后台启用主题
 
-在后台 **外观设置 -> 自定义主题 URL** 填入你的仓库 `dist` 分支地址（例如 `https://github.com/<你的用户名>/<仓库名>/tree/dist`）即可启用。
+本预览版在后台 **外观设置 -> 自定义主题 URL** 填入 `https://github.com/linxiao2723/cfsm-theme-mono/tree/dist-liquid-glass-v2`，预览后点击「应用自定义」。源码分支 `feat/liquid-glass-v2` 与预览产物分支独立发布，不会触发上面的 `dist` 自动更新。

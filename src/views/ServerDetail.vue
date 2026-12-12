@@ -9,17 +9,8 @@
         <span>{{ lang === 'zh' ? '返回节点列表' : 'Back to Nodes' }}</span>
       </button>
 
-      <div class="range-scroll">
-        <button
-          v-for="opt in rangeOptions"
-          :key="opt.hours"
-          class="filter-pill tnum"
-          :class="{ active: selectedHours === opt.hours }"
-          @click="switchRange(opt.hours)"
-        >
-          {{ opt.label }}
-        </button>
-      </div>
+      <GlassSegments class="range-scroll tnum" :model-value="selectedHours" :options="rangeOptions"
+        :label="lang === 'zh' ? '时间范围' : 'Time range'" @update:model-value="switchRange" />
     </div>
 
     <div v-if="errorMsg" class="banner error">
@@ -256,36 +247,13 @@
           :empty-text="lang === 'zh' ? '暂无磁盘 IO 数据' : 'No Disk IO data'"
         >
           <template #header-extra>
-            <div class="disk-mode-tabs">
-              <button
-                class="disk-tab"
-                :class="{ active: diskChartMode === 'throughput' }"
-                @click="diskChartMode = 'throughput'"
-              >
-                {{ lang === 'zh' ? '吞吐' : 'Throughput' }}
-              </button>
-              <button
-                class="disk-tab"
-                :class="{ active: diskChartMode === 'iops' }"
-                @click="diskChartMode = 'iops'"
-              >
-                IOPS
-              </button>
-              <button
-                class="disk-tab"
-                :class="{ active: diskChartMode === 'util' }"
-                @click="diskChartMode = 'util'"
-              >
-                {{ lang === 'zh' ? '利用率' : 'Util' }}
-              </button>
-              <button
-                class="disk-tab"
-                :class="{ active: diskChartMode === 'await' }"
-                @click="diskChartMode = 'await'"
-              >
-                {{ lang === 'zh' ? '延迟' : 'Await' }}
-              </button>
-            </div>
+            <GlassSegments class="disk-mode-tabs" button-class="disk-tab" v-model="diskChartMode"
+              :label="lang === 'zh' ? '磁盘指标' : 'Disk metric'" :options="[
+                { value: 'throughput', label: lang === 'zh' ? '吞吐' : 'Throughput' },
+                { value: 'iops', label: 'IOPS' },
+                { value: 'util', label: lang === 'zh' ? '利用率' : 'Util' },
+                { value: 'await', label: lang === 'zh' ? '延迟' : 'Await' }
+              ]" />
           </template>
           <template v-if="liveDiskStats" #sub-header>
             <div class="disk-metrics-bar tnum">
@@ -341,6 +309,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import MeterBar from '../components/MeterBar.vue'
 import LineChart from '../components/LineChart.vue'
+import GlassSegments from '../components/GlassSegments.vue'
 import { fetchServerDetail, fetchServerHistory, getSiteConfig, loadConfigOnce, loadSiteConfigOnce } from '../utils/api.js'
 import { getApiOrigin, getPrimaryApiBase, resolveTrustedApiBase } from '../utils/config.js'
 import { CFSMWebSocketClient } from '../utils/ws.js'
@@ -404,15 +373,15 @@ let inFlightRefresh = null
 let hiddenWhileTimedOut = false
 
 const rangeOptions = [
-  { hours: 0.167, label: '10m' },
-  { hours: 0.5, label: '30m' },
-  { hours: 1, label: '1h' },
-  { hours: 6, label: '6h' },
-  { hours: 12, label: '12h' },
-  { hours: 24, label: '24h' },
-  { hours: 48, label: '48h' },
-  { hours: 96, label: '96h' },
-  { hours: 168, label: '7d' }
+  { value: 0.167, label: '10m' },
+  { value: 0.5, label: '30m' },
+  { value: 1, label: '1h' },
+  { value: 6, label: '6h' },
+  { value: 12, label: '12h' },
+  { value: 24, label: '24h' },
+  { value: 48, label: '48h' },
+  { value: 96, label: '96h' },
+  { value: 168, label: '7d' }
 ]
 
 const online = computed(() => isServerOnline(server.value, nowTick.value))
@@ -1258,7 +1227,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border);
   gap: 2px;
 }
-.disk-tab {
+.disk-mode-tabs :deep(.disk-tab) {
   height: 22px;
   padding: 0 8px;
   border-radius: 999px;
@@ -1267,10 +1236,10 @@ onBeforeUnmount(() => {
   color: var(--muted-foreground);
   transition: background-color 0.14s ease, color 0.14s ease;
 }
-.disk-tab:hover {
+.disk-mode-tabs :deep(.disk-tab:hover) {
   color: var(--foreground);
 }
-.disk-tab.active {
+.disk-mode-tabs :deep(.disk-tab.active) {
   background: var(--primary);
   color: var(--primary-foreground);
 }

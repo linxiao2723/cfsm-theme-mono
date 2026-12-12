@@ -1,13 +1,15 @@
 <template>
   <div class="app-shell" @pointermove.passive="handleGlassPointerMove">
-    <div v-if="themeOptions.liquidGlass" class="liquid-ambient" aria-hidden="true">
-      <span class="liquid-orb liquid-orb-a"></span>
-      <span class="liquid-orb liquid-orb-b"></span>
-      <span class="liquid-orb liquid-orb-c"></span>
-      <span class="liquid-arc"></span>
+    <div v-if="activeGlass !== 'off'" class="liquid-ambient" aria-hidden="true">
+      <template v-if="activeGlass === 'standard'">
+        <span class="liquid-orb liquid-orb-a"></span>
+        <span class="liquid-orb liquid-orb-b"></span>
+        <span class="liquid-orb liquid-orb-c"></span>
+        <span class="liquid-arc"></span>
+      </template>
     </div>
     <header class="sticky-header">
-      <div class="container header-inner">
+      <div v-lens class="container header-inner">
         <div class="brand-group">
           <button class="brand-btn" @click="$router.push('/')">
             <span class="status-dot online"></span>
@@ -68,7 +70,8 @@
           </button>
 
           <!-- Rule: Admin entry MUST link directly to /admin#/admin -->
-          <a href="/admin#/admin" class="btn header-btn">
+          <a href="/admin#/admin" class="btn header-btn"
+            :title="sysConfig.authorization ? (lang === 'zh' ? '进入后台' : 'Admin') : (lang === 'zh' ? '登录' : 'Sign In')">
             <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path v-if="sysConfig.authorization" d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z" />
               <template v-else>
@@ -136,7 +139,7 @@ import {
   lang,
   syncCustomBackgroundClass,
   sysConfig,
-  themeOptions,
+  activeGlass,
   toggleDarkMode,
   toggleLanguage,
   wsLiveState
@@ -153,7 +156,7 @@ let pendingPointer = null
 let reducedMotionMq = null
 
 function handleGlassPointerMove(e) {
-  if (!themeOptions.liquidGlass || e.pointerType === 'touch') return
+  if (activeGlass.value === 'off' || e.pointerType === 'touch') return
   if (reducedMotionMq?.matches) return
   const card = e.target?.closest?.('.card, .summary-card')
   if (!card) return

@@ -1,4 +1,5 @@
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
+import { glassMode } from '../utils/glass.js'
 import { getMetaBackground, getMetaTitle, normalizeApiBase } from '../utils/config.js'
 import { saveThemeOptions } from '../utils/api.js'
 
@@ -28,7 +29,8 @@ const DEFAULT_THEME_OPTIONS = {
   blurOfflineCards: true,
   chartShowStats: true,
   chartAreaFill: true,
-  liquidGlass: true
+  liquidGlass: true,
+  glassMode: 'enhanced'
 }
 
 export const sysConfig = reactive({
@@ -64,6 +66,8 @@ export const sysConfig = reactive({
 
 export const siteSysConfigs = reactive({})
 export const themeOptions = reactive({ ...DEFAULT_THEME_OPTIONS })
+export const glassPreview = ref(null)
+export const activeGlass = computed(() => glassPreview.value ?? themeOptions.glassMode)
 export const isDark = ref(false)
 export const lang = ref('zh')
 export const wsLiveState = reactive({
@@ -154,12 +158,6 @@ function applyDarkClass(dark) {
   }
 }
 
-function applyLiquidGlassClass(enabled) {
-  if (typeof document !== 'undefined') {
-    document.documentElement.classList.toggle('liquid-glass', Boolean(enabled))
-  }
-}
-
 function getSavedThemeOptions() {
   try {
     const raw = localStorage.getItem(LOCAL_OPTS_KEY)
@@ -173,7 +171,7 @@ function getSavedThemeOptions() {
 
 export function serializeThemeOptions(source = themeOptions) {
   const s = source || DEFAULT_THEME_OPTIONS
-  const parsedLiquid = parseBoolFlag(s.liquidGlass)
+  const mode = glassMode(s)
   return {
     viewMode: s.viewMode,
     gridColumns: s.gridColumns,
@@ -184,15 +182,15 @@ export function serializeThemeOptions(source = themeOptions) {
     blurOfflineCards: Boolean(s.blurOfflineCards),
     chartShowStats: Boolean(s.chartShowStats),
     chartAreaFill: Boolean(s.chartAreaFill),
-    liquidGlass: parsedLiquid !== undefined ? parsedLiquid : Boolean(s.liquidGlass)
+    liquidGlass: mode !== 'off',
+    glassMode: mode
   }
 }
 
 function applyMergedThemeOptions(backendOpts = {}, localOpts = {}) {
   Object.assign(themeOptions, DEFAULT_THEME_OPTIONS, backendOpts, localOpts)
-  const parsedLiquid = parseBoolFlag(themeOptions.liquidGlass)
-  themeOptions.liquidGlass = parsedLiquid !== undefined ? parsedLiquid : true
-  applyLiquidGlassClass(themeOptions.liquidGlass)
+  themeOptions.glassMode = glassMode(backendOpts, localOpts)
+  themeOptions.liquidGlass = themeOptions.glassMode !== 'off'
 }
 
 function resolvePreferredDark(pref) {
@@ -219,6 +217,10 @@ if (typeof window !== 'undefined') {
   applyDarkClass(resolvePreferredDark(getSavedAppearance() || 'auto'))
   lang.value = resolvePreferredLang(getSavedLang() || 'auto')
   applyMergedThemeOptions({}, getSavedThemeOptions())
+  watch(activeGlass, mode => {
+    document.documentElement.dataset.glass = mode
+    document.documentElement.classList.toggle('liquid-glass', mode !== 'off')
+  }, { immediate: true, flush: 'sync' })
   ensureColorSchemeListener()
 }
 
@@ -374,10 +376,11 @@ export function toggleLanguage() {
 }
 
 export async function updateThemeOptions(patch, syncToBackend = false) {
+  const mode = glassMode(themeOptions, patch)
   Object.assign(themeOptions, patch)
+  themeOptions.glassMode = mode
   const plain = serializeThemeOptions(themeOptions)
   themeOptions.liquidGlass = plain.liquidGlass
-  applyLiquidGlassClass(plain.liquidGlass)
   try { localStorage.setItem(LOCAL_OPTS_KEY, JSON.stringify(plain)) } catch {}
   if (syncToBackend && sysConfig.authorization) {
     const res = await saveThemeOptions(plain, sysConfig)

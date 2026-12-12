@@ -26,24 +26,8 @@
 
     <!-- Filter Toolbar -->
     <div class="toolbar">
-      <div class="filter-pills">
-        <button
-          class="filter-pill"
-          :class="{ active: selectedGroup === '__all__' }"
-          @click="selectedGroup = '__all__'"
-        >
-          {{ lang === 'zh' ? '全部' : 'All' }} ({{ servers.length }})
-        </button>
-        <button
-          v-for="g in groups"
-          :key="g"
-          class="filter-pill"
-          :class="{ active: selectedGroup === g }"
-          @click="selectedGroup = g"
-        >
-          {{ g }}
-        </button>
-      </div>
+      <GlassSegments v-model="selectedGroup" class="filter-pills" :options="groupOptions"
+        :label="lang === 'zh' ? '节点分组' : 'Node groups'" />
 
       <div class="toolbar-right" style="display: flex; align-items: center; gap: 8px;">
         <input
@@ -52,13 +36,10 @@
           class="search-input"
           :placeholder="lang === 'zh' ? '筛选节点名称 / 地区...' : 'Filter nodes...'"
         />
-        <button
-          class="btn"
-          style="height: 30px; font-size: 12px;"
-          @click="toggleViewMode"
-        >
-          {{ themeOptions.viewMode === 'grid' ? (lang === 'zh' ? '列表视图' : 'Table') : (lang === 'zh' ? '卡片视图' : 'Cards') }}
-        </button>
+        <GlassSegments class="view-segments" :model-value="themeOptions.viewMode"
+          :label="lang === 'zh' ? '首页视图模式' : 'Dashboard View'"
+          :options="[{ value: 'grid', label: lang === 'zh' ? '卡片' : 'Cards' }, { value: 'table', label: lang === 'zh' ? '列表' : 'Table' }]"
+          @update:model-value="viewMode => updateThemeOptions({ viewMode }, false)" />
       </div>
     </div>
 
@@ -147,6 +128,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import SummaryStrip from '../components/SummaryStrip.vue'
+import GlassSegments from '../components/GlassSegments.vue'
 import ServerCard from '../components/ServerCard.vue'
 import { fetchServers, getSiteConfig, loadConfigOnce, loadServersSnapshot, loadSiteConfigOnce, saveServersSnapshot } from '../utils/api.js'
 import { preloadServerDetail } from '../router/index.js'
@@ -246,13 +228,16 @@ function formatPct(used, total) {
   return p === null ? '-' : `${p.toFixed(1)}%`
 }
 
-const groups = computed(() => {
+const groupOptions = computed(() => {
   const set = new Set()
   for (const s of servers.value) {
     const g = (s.server_group || s.group || '').trim()
     if (g) set.add(g)
   }
-  return Array.from(set)
+  return [
+    { value: '__all__', label: `${lang.value === 'zh' ? '全部' : 'All'} (${servers.value.length})` },
+    ...Array.from(set, value => ({ value, label: value }))
+  ]
 })
 
 const filteredServers = computed(() => {
@@ -743,11 +728,6 @@ function handleVisibilityChange() {
       reloadAll()
     }
   }
-}
-
-function toggleViewMode() {
-  const next = themeOptions.viewMode === 'grid' ? 'table' : 'grid'
-  updateThemeOptions({ viewMode: next }, false)
 }
 
 function goDetail(srv) {

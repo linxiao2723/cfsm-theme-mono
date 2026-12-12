@@ -22,15 +22,17 @@
         var dark = appearance === 'dark' ||
           (appearance !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
         root.classList.toggle('dark', !!dark)
-        var liquid = true
+        var glass = 'enhanced'
         try {
           var opts = JSON.parse(localStorage.getItem('cfsm_mono_theme_options') || '{}')
           if (opts && typeof opts === 'object') {
-            var v = opts.liquidGlass
-            if (v === false || v === 'false' || v === '0' || v === 0) liquid = false
+            var v = String(opts.liquidGlass).trim().toLowerCase()
+            if (['off', 'standard', 'enhanced'].includes(opts.glassMode)) glass = opts.glassMode
+            else if (v === 'false' || v === '0') glass = 'off'
           }
         } catch (e) {}
-        root.classList.toggle('liquid-glass', liquid)
+        root.dataset.glass = glass
+        root.classList.toggle('liquid-glass', glass !== 'off')
       } catch (e) {}
 
       try {
