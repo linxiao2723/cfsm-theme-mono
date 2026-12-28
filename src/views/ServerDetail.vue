@@ -15,10 +15,15 @@
 
     <div v-if="errorMsg" class="banner error">
       <span>{{ errorMsg }}</span>
-      <button class="btn" @click="loadInitial">{{ lang === 'zh' ? '重试' : 'Retry' }}</button>
+      <button class="btn" @click="retryFailed">{{ lang === 'zh' ? '重试' : 'Retry' }}</button>
     </div>
 
-    <div v-if="wsTimedOut" class="banner">
+    <div v-if="wsConfigWarning" class="banner">
+      <span>{{ wsConfigWarning }}</span>
+      <button class="btn" @click="retrySecondaryWsConfig">{{ lang === 'zh' ? '重试副站配置' : 'Retry Site Config' }}</button>
+    </div>
+
+    <div v-if="wsTimedOut && server" class="banner">
       <span>{{ lang === 'zh' ? '详情页实时推送已超时暂停，是否继续？' : 'Real-time updates paused after timeout. Resume?' }}</span>
       <button class="btn btn-primary" @click="resumeWs">{{ lang === 'zh' ? '继续' : 'Resume' }}</button>
     </div>
@@ -176,12 +181,13 @@
         </div>
       </section>
 
-      <!-- History Charts (Reuses /api/history/all exclusively) -->
+      <!-- History Charts (Reuses /api/history/all exclusively; live values decoupled via :latest-map) -->
       <div class="charts-grid">
         <LineChart
           :title="lang === 'zh' ? 'CPU 与内存历史' : 'CPU & Memory History'"
           :timestamps="timestamps"
           :series="cpuRamSeries"
+          :latest-map="cpuRamLatest"
           unit="%"
           unit-mode="percent"
           :fixed-max="100"
@@ -195,6 +201,7 @@
           :title="lang === 'zh' ? '网络速率历史' : 'Network Speed History'"
           :timestamps="timestamps"
           :series="netSeries"
+          :latest-map="netLatest"
           unit="B/s"
           unit-mode="bytesSpeed"
           :show-stats="themeOptions.chartShowStats"
@@ -208,6 +215,7 @@
           :title="lang === 'zh' ? '延迟追踪 (ms)' : 'Latency History (ms)'"
           :timestamps="timestamps"
           :series="pingSeries"
+          :latest-map="pingLatest"
           unit="ms"
           unit-mode="ms"
           :null-label="lang === 'zh' ? '超时' : 'Timeout'"
@@ -222,6 +230,7 @@
           :title="lang === 'zh' ? '丢包率 (%)' : 'Packet Loss (%)'"
           :timestamps="timestamps"
           :series="lossSeries"
+          :latest-map="lossLatest"
           unit="%"
           unit-mode="percent"
           :fixed-max="100"
@@ -232,12 +241,13 @@
           :empty-text="lang === 'zh' ? '暂无丢包数据' : 'No loss data'"
         />
 
-        <!-- Disk IO Chart with 6-metric bar & 4-mode independent unit toggle: ONLY rendered when disk object exists -->
+        <!-- Disk IO Chart with 6-metric bar & 4-mode independent unit toggle: ONLY rendered when history disk object exists -->
         <LineChart
           v-if="hasDiskIo"
           :title="diskChartTitle"
           :timestamps="timestamps"
           :series="diskIoSeries"
+          :latest-map="diskLatest"
           :unit="diskChartUnit"
           :unit-mode="diskChartUnitMode"
           :fixed-max="diskChartFixedMax"
@@ -291,6 +301,7 @@
           :title="lang === 'zh' ? 'GPU 利用率历史 (%)' : 'GPU Utilization History (%)'"
           :timestamps="timestamps"
           :series="gpuHistorySeries"
+          :latest-map="gpuLatest"
           unit="%"
           unit-mode="percent"
           :fixed-max="100"
@@ -299,6 +310,21 @@
           :lang="lang"
           :empty-text="lang === 'zh' ? '暂无 GPU 历史数据' : 'No GPU history data'"
         />
+      </div>
+    </template>
+
+    <!-- Equal-height cold-start detail skeleton (zero blank jump) -->
+    <template v-else-if="initialLoading && !errorMsg">
+      <section class="panel detail-hero detail-skel" aria-hidden="true">
+        <div class="skel-bar" style="height: 22px; width: 34%;"></div>
+        <div class="skel-bar" style="height: 14px; width: 68%; margin-top: 16px;"></div>
+        <div class="skel-bar" style="height: 14px; width: 52%; margin-top: 10px;"></div>
+      </section>
+      <section class="summary-grid detail-meters" aria-hidden="true">
+        <div v-for="i in 4" :key="i" class="panel meter-panel detail-skel" style="min-height: 76px;"></div>
+      </section>
+      <div class="charts-grid" aria-hidden="true">
+        <div v-for="i in 2" :key="i" class="panel detail-skel" style="min-height: 240px;"></div>
       </div>
     </template>
   </main>
@@ -310,10 +336,11 @@ import { useRoute } from 'vue-router'
 import MeterBar from '../components/MeterBar.vue'
 import LineChart from '../components/LineChart.vue'
 import GlassSegments from '../components/GlassSegments.vue'
-import { fetchServerDetail, fetchServerHistory, getSiteConfig, loadConfigOnce, loadSiteConfigOnce } from '../utils/api.js'
-import { getApiOrigin, getPrimaryApiBase, resolveTrustedApiBase } from '../utils/config.js'
+import { clearSiteConfigError, fetchServerDetail, fetchServerHistory, getBaseRevocationGen, getCachedServerById, getSiteConfig, loadConfigOnce, loadSiteConfigOnce, revokedBaseEvent, syncCachedServer } from '../utils/api.js'
+import { getPrimaryApiBase, resolveTrustedApiBase } from '../utils/config.js'
+import { clearWsTimedOut, getApiBaseKey, getAuthGeneration, isWsTimedOut, markWsHiddenWhileTimedOut, wasWsHiddenWhileTimedOut } from '../utils/http.js'
 import { CFSMWebSocketClient } from '../utils/ws.js'
-import { extractSampleMetrics, mergeServerMetrics } from '../utils/metrics.js'
+import { createIncrementalMetricsMerger, isValidDiskIo } from '../utils/metrics.js'
 import {
   formatBillingPrice,
   formatBytes,
@@ -351,9 +378,11 @@ const apiBase = computed(() => resolveTrustedApiBase(route.query.base))
 const effectiveSysConfig = computed(() => getRuntimeSysConfig(apiBase.value))
 
 const server = ref(null)
+const initialLoading = ref(true)
 const historyRows = ref([])
 const historyLoading = ref(false)
 const errorMsg = ref('')
+const wsConfigWarning = ref('')
 const selectedHours = ref(0.167) // Default 10 minutes per Rule 5
 const wsTimedOut = ref(false)
 const flagBroken = ref(false)
@@ -361,16 +390,25 @@ const osBroken = ref(false)
 const nowTick = ref(Date.now())
 const diskChartMode = ref('throughput') // 'throughput' | 'iops' | 'util' | 'await'
 
+const configFailed = ref(false)
+const detailFailed = ref(false)
+const historyFailed = ref(false)
+const metricsMerger = createIncrementalMetricsMerger()
+
 let wsClient = null
 let clockTimer = null
+let wsCommitTimer = null
+let pendingWsServer = null
+let lastWsCommitAt = 0
+const DETAIL_WS_THROTTLE_MS = 300
 let isUnmounted = false
 let routeVersion = 0
 let detailVersion = 0
 let historySeq = 0
 let wsConnectVersion = 0
+let configResolvedForRoute = false
 let inFlightInitial = null
 let inFlightRefresh = null
-let hiddenWhileTimedOut = false
 
 const rangeOptions = [
   { value: 0.167, label: '10m' },
@@ -498,95 +536,151 @@ const liveProbeItems = computed(() => {
 })
 
 const timestamps = computed(() => historyRows.value.map((r) => r.timestamp || r.ts || 0))
+const ramTotal = computed(() => toNum(server.value?.ram_total, 0))
 
+const serverNodeNames = computed(() => {
+  const s = server.value
+  return JSON.stringify([s?.node_1_name || '', s?.node_2_name || '', s?.node_3_name || '', s?.node_4_name || ''])
+})
+
+const probeChannels = computed(() => {
+  const [n1, n2, n3, n4] = JSON.parse(serverNodeNames.value)
+  const hasAny = Boolean(n1 || n2 || n3 || n4)
+  return getPingChannels(effectiveSysConfig.value, hasAny ? {
+    node_1_name: n1,
+    node_2_name: n2,
+    node_3_name: n3,
+    node_4_name: n4
+  } : null)
+})
+
+const livePingConfiguredMask = computed(() => {
+  const s = server.value
+  if (!s) return ''
+  return probeChannels.value
+    .filter((ch) => parseProbeMetric(s[ch.pingKey], 'ms', lang.value) !== null)
+    .map((ch) => ch.pingKey)
+    .join(',')
+})
+
+const liveLossConfiguredMask = computed(() => {
+  const s = server.value
+  if (!s) return ''
+  return probeChannels.value
+    .filter((ch) => parseProbeMetric(s[ch.lossKey], '%', lang.value) !== null)
+    .map((ch) => ch.lossKey)
+    .join(',')
+})
+
+// History series depend ONLY on [historyRows, lang, effectiveSysConfig, ramTotal, diskChartMode]
+// so live WS ticks never trigger history array/SVG recomputation.
 const cpuRamSeries = computed(() => {
-  const ramTotal = toNum(server.value?.ram_total, 0)
-  const ramPctVal = pct(server.value?.ram_used, ramTotal)
+  const total = ramTotal.value
   const cpuVals = historyRows.value.map((r) => (r.cpu !== undefined && r.cpu !== null ? toNum(r.cpu, null) : null))
   const ramVals = historyRows.value.map((r) => {
-    if (r.ram_used === undefined || r.ram_used === null || ramTotal <= 0) return null
-    return (toNum(r.ram_used, 0) / ramTotal) * 100
+    if (r.ram_used === undefined || r.ram_used === null || total <= 0) return null
+    return (toNum(r.ram_used, 0) / total) * 100
   })
   return [
-    { key: 'cpu', label: 'CPU', values: cpuVals, latestText: server.value ? `${toNum(server.value.cpu, 0).toFixed(1)}%` : '' },
-    { key: 'ram', label: lang.value === 'zh' ? '内存' : 'RAM', values: ramVals, latestText: ramPctVal !== null ? `${ramPctVal.toFixed(1)}%` : '' }
+    { key: 'cpu', label: 'CPU', values: cpuVals },
+    { key: 'ram', label: lang.value === 'zh' ? '内存' : 'RAM', values: ramVals }
   ]
+})
+
+const cpuRamLatest = computed(() => {
+  const s = server.value
+  if (!s) return {}
+  const ramPctVal = pct(s.ram_used, ramTotal.value)
+  return {
+    cpu: `${toNum(s.cpu, 0).toFixed(1)}%`,
+    ram: ramPctVal !== null ? `${ramPctVal.toFixed(1)}%` : ''
+  }
 })
 
 const netSeries = computed(() => {
   const rxVals = historyRows.value.map((r) => (r.net_in_speed !== undefined && r.net_in_speed !== null ? toNum(r.net_in_speed, 0) : null))
   const txVals = historyRows.value.map((r) => (r.net_out_speed !== undefined && r.net_out_speed !== null ? toNum(r.net_out_speed, 0) : null))
   return [
-    { key: 'rx', label: lang.value === 'zh' ? '下载' : 'RX', values: rxVals, latestText: server.value ? formatSpeed(online.value ? server.value.net_in_speed : 0) : '' },
-    { key: 'tx', label: lang.value === 'zh' ? '上传' : 'TX', values: txVals, latestText: server.value ? formatSpeed(online.value ? server.value.net_out_speed : 0) : '' }
+    { key: 'rx', label: lang.value === 'zh' ? '下载' : 'RX', values: rxVals },
+    { key: 'tx', label: lang.value === 'zh' ? '上传' : 'TX', values: txVals }
   ]
+})
+
+const netLatest = computed(() => {
+  const s = server.value
+  if (!s) return {}
+  return {
+    rx: formatSpeed(online.value ? s.net_in_speed : 0),
+    tx: formatSpeed(online.value ? s.net_out_speed : 0)
+  }
 })
 
 // 3-state ping/loss series strictly from /api/history/all rows:
 // undefined = unconfigured/disabled, null = explicit timeout, number = measured value (including 0)
 const pingSeries = computed(() => {
-  const channels = getPingChannels(effectiveSysConfig.value, server.value)
+  const liveSet = new Set(livePingConfiguredMask.value ? livePingConfiguredMask.value.split(',') : [])
   const out = []
-  for (const ch of channels) {
-    let configured = false
+  for (const ch of probeChannels.value) {
+    let configured = liveSet.has(ch.pingKey)
     const vals = historyRows.value.map((r) => {
       const parsed = parseProbeMetric(r[ch.pingKey], 'ms', lang.value)
       if (parsed === null) return undefined
       configured = true
       return parsed.state === 'timeout' ? null : parsed.value
     })
-    const live = parseProbeMetric(server.value?.[ch.pingKey], 'ms', lang.value)
-    if (live !== null) configured = true
     if (configured) {
-      out.push({
-        key: ch.pingKey,
-        label: ch.label,
-        values: vals,
-        latestText: live ? live.text : ''
-      })
+      out.push({ key: ch.pingKey, label: ch.label, values: vals })
     }
   }
   return out
 })
 
+const pingLatest = computed(() => {
+  const s = server.value
+  if (!s) return {}
+  const map = {}
+  for (const ch of probeChannels.value) {
+    const live = parseProbeMetric(s[ch.pingKey], 'ms', lang.value)
+    if (live) map[ch.pingKey] = live.text
+  }
+  return map
+})
+
 const lossSeries = computed(() => {
-  const channels = getPingChannels(effectiveSysConfig.value, server.value)
+  const liveSet = new Set(liveLossConfiguredMask.value ? liveLossConfiguredMask.value.split(',') : [])
   const out = []
-  for (const ch of channels) {
-    let configured = false
+  for (const ch of probeChannels.value) {
+    let configured = liveSet.has(ch.lossKey)
     const vals = historyRows.value.map((r) => {
       const parsed = parseProbeMetric(r[ch.lossKey], '%', lang.value)
       if (parsed === null) return undefined
       configured = true
       return parsed.state === 'timeout' ? null : parsed.value
     })
-    const live = parseProbeMetric(server.value?.[ch.lossKey], '%', lang.value)
-    if (live !== null) configured = true
     if (configured) {
-      out.push({
-        key: ch.lossKey,
-        label: ch.label,
-        values: vals,
-        latestText: live ? live.text : ''
-      })
+      out.push({ key: ch.lossKey, label: ch.label, values: vals })
     }
   }
   return out
 })
 
+const lossLatest = computed(() => {
+  const s = server.value
+  if (!s) return {}
+  const map = {}
+  for (const ch of probeChannels.value) {
+    const live = parseProbeMetric(s[ch.lossKey], '%', lang.value)
+    if (live) map[ch.lossKey] = live.text
+  }
+  return map
+})
+
 const hasDiskIo = computed(() => {
-  return Boolean(server.value?.disk && typeof server.value.disk === 'object') ||
-    historyRows.value.some((r) => r.disk && typeof r.disk === 'object')
+  return historyRows.value.some((r) => isValidDiskIo(r.disk))
 })
 
 const liveDiskStats = computed(() => {
-  if (server.value?.disk && typeof server.value.disk === 'object') return server.value.disk
-  for (let i = historyRows.value.length - 1; i >= 0; i--) {
-    if (historyRows.value[i].disk && typeof historyRows.value[i].disk === 'object') {
-      return historyRows.value[i].disk
-    }
-  }
-  return null
+  return isValidDiskIo(server.value?.disk) ? server.value.disk : null
 })
 
 function formatDiskMs(val) {
@@ -628,37 +722,49 @@ const diskChartFixedMax = computed(() => {
 })
 
 const diskIoSeries = computed(() => {
-  const liveDisk = liveDiskStats.value
   if (diskChartMode.value === 'iops') {
     const readIops = historyRows.value.map((r) => parseOptionalFiniteNumber(r.disk?.read_iops))
     const writeIops = historyRows.value.map((r) => parseOptionalFiniteNumber(r.disk?.write_iops))
     return [
-      { key: 'read_iops', label: lang.value === 'zh' ? '读 IOPS' : 'Read IOPS', values: readIops, latestText: liveDisk ? formatCompactNumber(liveDisk.read_iops) : '' },
-      { key: 'write_iops', label: lang.value === 'zh' ? '写 IOPS' : 'Write IOPS', values: writeIops, latestText: liveDisk ? formatCompactNumber(liveDisk.write_iops) : '' }
+      { key: 'read_iops', label: lang.value === 'zh' ? '读 IOPS' : 'Read IOPS', values: readIops },
+      { key: 'write_iops', label: lang.value === 'zh' ? '写 IOPS' : 'Write IOPS', values: writeIops }
     ]
   }
   if (diskChartMode.value === 'util') {
     const utilVals = historyRows.value.map((r) => parseOptionalFiniteNumber(r.disk?.util))
-    const liveUtil = parseOptionalFiniteNumber(liveDisk?.util)
     return [
-      { key: 'util', label: lang.value === 'zh' ? '利用率' : 'Util', values: utilVals, latestText: liveUtil !== null ? formatDiskPct(liveUtil) : '' }
+      { key: 'util', label: lang.value === 'zh' ? '利用率' : 'Util', values: utilVals }
     ]
   }
   if (diskChartMode.value === 'await') {
     const awaitVals = historyRows.value.map((r) => parseOptionalFiniteNumber(r.disk?.await_ms))
-    const liveAwait = parseOptionalFiniteNumber(liveDisk?.await_ms)
     return [
-      { key: 'await_ms', label: lang.value === 'zh' ? '等待延迟' : 'Await', values: awaitVals, latestText: liveAwait !== null ? formatDiskMs(liveAwait) : '' }
+      { key: 'await_ms', label: lang.value === 'zh' ? '等待延迟' : 'Await', values: awaitVals }
     ]
   }
   const readVals = historyRows.value.map((r) => parseOptionalFiniteNumber(r.disk?.read_bps))
   const writeVals = historyRows.value.map((r) => parseOptionalFiniteNumber(r.disk?.write_bps))
-  const liveRead = parseOptionalFiniteNumber(liveDisk?.read_bps)
-  const liveWrite = parseOptionalFiniteNumber(liveDisk?.write_bps)
   return [
-    { key: 'read', label: lang.value === 'zh' ? '读取' : 'Read', values: readVals, latestText: liveRead !== null ? formatSpeed(liveRead) : '' },
-    { key: 'write', label: lang.value === 'zh' ? '写入' : 'Write', values: writeVals, latestText: liveWrite !== null ? formatSpeed(liveWrite) : '' }
+    { key: 'read', label: lang.value === 'zh' ? '读取' : 'Read', values: readVals },
+    { key: 'write', label: lang.value === 'zh' ? '写入' : 'Write', values: writeVals }
   ]
+})
+
+const diskLatest = computed(() => {
+  const liveDisk = liveDiskStats.value
+  if (!liveDisk) return {}
+  const liveRead = parseOptionalFiniteNumber(liveDisk.read_bps)
+  const liveWrite = parseOptionalFiniteNumber(liveDisk.write_bps)
+  const liveUtil = parseOptionalFiniteNumber(liveDisk.util)
+  const liveAwait = parseOptionalFiniteNumber(liveDisk.await_ms)
+  return {
+    read: liveRead !== null ? formatSpeed(liveRead) : '',
+    write: liveWrite !== null ? formatSpeed(liveWrite) : '',
+    read_iops: formatCompactNumber(liveDisk.read_iops),
+    write_iops: formatCompactNumber(liveDisk.write_iops),
+    util: liveUtil !== null ? formatDiskPct(liveUtil) : '',
+    await_ms: liveAwait !== null ? formatDiskMs(liveAwait) : ''
+  }
 })
 
 const gpuHistorySeries = computed(() => {
@@ -675,11 +781,6 @@ const gpuHistorySeries = computed(() => {
   })
   if (gpuMap.size === 0) return []
 
-  const liveByKey = new Map()
-  gpuList.value.forEach((g) => {
-    liveByKey.set(`gpu-${g.id}`, g)
-  })
-
   const out = []
   for (const meta of gpuMap.values()) {
     const vals = historyRows.value.map((row) => {
@@ -688,17 +789,24 @@ const gpuHistorySeries = computed(() => {
       return parseOptionalFiniteNumber(hit?.info)
     })
     if (vals.some((v) => typeof v === 'number' && Number.isFinite(v))) {
-      const liveItem = liveByKey.get(meta.key)
-      const liveVal = liveItem ? liveItem.value : null
       out.push({
         key: meta.key,
         label: meta.label,
-        values: vals,
-        latestText: liveVal !== null ? `${liveVal.toFixed(1)}%` : ''
+        values: vals
       })
     }
   }
   return out
+})
+
+const gpuLatest = computed(() => {
+  const map = {}
+  for (const g of gpuList.value) {
+    if (g.value !== null) {
+      map[`gpu-${g.id}`] = `${g.value.toFixed(1)}%`
+    }
+  }
+  return map
 })
 
 function formatApiError(err, hours = selectedHours.value) {
@@ -739,16 +847,65 @@ function stopClock() {
   }
 }
 
+function detailMetricKey(base, id) {
+  return `${base || ''}::${String(id ?? '')}`
+}
+
+function clearPendingDetailWs() {
+  pendingWsServer = null
+  if (wsCommitTimer) {
+    clearTimeout(wsCommitTimer)
+    wsCommitTimer = null
+  }
+}
+
+function flushDetailWsCommit(targetBase) {
+  wsCommitTimer = null
+  if (isUnmounted || document.hidden || !pendingWsServer) {
+    pendingWsServer = null
+    return
+  }
+  const next = pendingWsServer
+  pendingWsServer = null
+  const now = Date.now()
+  lastWsCommitAt = now
+  server.value = next
+  syncCachedServer(targetBase, next)
+  nowTick.value = now
+  setWsLiveState('connected', now)
+}
+
+function purgeDetailData() {
+  server.value = null
+  historyRows.value = []
+  wsTimedOut.value = false
+  wsConfigWarning.value = ''
+  disconnectWs()
+  metricsMerger.reset()
+}
+
+watch(
+  revokedBaseEvent,
+  (ev) => {
+    if (!ev || !ev.seq) return
+    if (ev.all || getApiBaseKey(ev.apiBase) === getApiBaseKey(apiBase.value)) {
+      purgeDetailData()
+    }
+  },
+  { flush: 'sync' }
+)
+
 function disconnectWs() {
   wsConnectVersion += 1
+  clearPendingDetailWs()
   if (wsClient) {
-    wsClient.disconnect()
+    wsClient.disconnect(isWsTimedOut(wsClient.apiBase))
     wsClient = null
   }
   if (!isUnmounted) {
-    if (wsTimedOut.value) {
+    if (wsTimedOut.value && server.value) {
       setWsLiveState('timeout')
-    } else if (document.hidden) {
+    } else if (document.hidden && server.value) {
       setWsLiveState('paused')
     } else {
       setWsLiveState('idle', 0)
@@ -759,46 +916,59 @@ function disconnectWs() {
 function syncDetailSysConfig(base, detailSysConfig) {
   if (!detailSysConfig || typeof detailSysConfig !== 'object') return
   setSiteSysConfigs({ [base]: detailSysConfig })
-  if (getApiOrigin(base) === getApiOrigin(getPrimaryApiBase())) {
+  if (getApiBaseKey(base) === getPrimaryApiBase()) {
     mergeRuntimeSysConfig(detailSysConfig)
   }
 }
 
-function openWsClient(targetBase, targetId, siteCfg, myRouteVersion, connectToken) {
+function openWsClient(targetBase, targetId, siteCfg, myRouteVersion, connectToken, startAuthGen = getAuthGeneration(), startBaseRevGen = getBaseRevocationGen(targetBase)) {
   if (
     isUnmounted ||
     document.hidden ||
-    wsTimedOut.value ||
+    isWsTimedOut(targetBase) ||
     myRouteVersion !== routeVersion ||
-    connectToken !== wsConnectVersion
+    connectToken !== wsConnectVersion ||
+    getAuthGeneration() !== startAuthGen ||
+    getBaseRevocationGen(targetBase) !== startBaseRevGen
   ) {
+    if (!isUnmounted && server.value && isWsTimedOut(targetBase)) {
+      wsTimedOut.value = true
+      setWsLiveState('timeout')
+    }
     return
   }
+  const isPrimary = getApiBaseKey(targetBase) === getPrimaryApiBase()
   const timeoutMinutes = Number(
-    siteCfg?.frontend_ws_timeout_minutes ?? sysConfig.frontend_ws_timeout_minutes ?? 0
+    isPrimary
+      ? (siteCfg?.frontend_ws_timeout_minutes ?? sysConfig.frontend_ws_timeout_minutes ?? 0)
+      : (siteCfg?.frontend_ws_timeout_minutes ?? 0)
   )
+  const key = detailMetricKey(targetBase, targetId)
   const client = new CFSMWebSocketClient({
     apiBase: targetBase,
     scope: targetId, // Rule 2: Detail page MUST use subscribe=<id>
     timeoutMinutes,
+    siteConfig: siteCfg,
     onBatchUpdate: (updates, msgTs) => {
-      if (isUnmounted || wsClient !== client) return
+      if (isUnmounted || wsClient !== client || !server.value) return
+      let current = pendingWsServer || server.value
       let updated = false
       for (const item of updates) {
         if (String(item.serverId ?? item.id ?? '') !== serverId.value) continue
         if (!Array.isArray(item.samples)) continue
-        for (const sample of item.samples) {
-          const m = extractSampleMetrics(sample)
-          if (m && server.value) {
-            server.value = mergeServerMetrics(server.value, m, sample.ts || msgTs)
-            updated = true
-          }
+        const result = metricsMerger.mergeSamples(key, current, item.samples, msgTs)
+        if (result.changed) {
+          current = result.server
+          updated = true
         }
       }
-      if (updated) {
-        const now = Date.now()
-        nowTick.value = now
-        setWsLiveState('connected', now)
+      if (!updated) return
+      pendingWsServer = current
+      const elapsed = Date.now() - lastWsCommitAt
+      if (elapsed >= DETAIL_WS_THROTTLE_MS && !wsCommitTimer) {
+        flushDetailWsCommit(targetBase)
+      } else if (!wsCommitTimer) {
+        wsCommitTimer = setTimeout(() => flushDetailWsCommit(targetBase), Math.max(16, DETAIL_WS_THROTTLE_MS - elapsed))
       }
     },
     onStatusChange: (status) => {
@@ -819,13 +989,20 @@ function openWsClient(targetBase, targetId, siteCfg, myRouteVersion, connectToke
 async function connectWs() {
   disconnectWs()
   if (isUnmounted || document.hidden || !serverId.value) return
-  wsTimedOut.value = false
-  hiddenWhileTimedOut = false
 
   const targetBase = apiBase.value
   const targetId = serverId.value
   const myRouteVersion = routeVersion
   const connectToken = wsConnectVersion
+  const startAuthGen = getAuthGeneration()
+  const startBaseRevGen = getBaseRevocationGen(targetBase)
+
+  if (isWsTimedOut(targetBase)) {
+    wsTimedOut.value = true
+    if (server.value) setWsLiveState('timeout')
+    return
+  }
+  wsTimedOut.value = false
 
   let siteCfg = typeof getSiteConfig === 'function' ? getSiteConfig(targetBase) : null
   if (!siteCfg && typeof loadSiteConfigOnce === 'function') {
@@ -838,16 +1015,33 @@ async function connectWs() {
     if (
       isUnmounted ||
       document.hidden ||
-      wsTimedOut.value ||
+      isWsTimedOut(targetBase) ||
       myRouteVersion !== routeVersion ||
-      connectToken !== wsConnectVersion
+      connectToken !== wsConnectVersion ||
+      getAuthGeneration() !== startAuthGen ||
+      getBaseRevocationGen(targetBase) !== startBaseRevGen
     ) {
       return
     }
     siteCfg = (typeof getSiteConfig === 'function' ? getSiteConfig(targetBase) : null) || siteCfg
   }
 
-  openWsClient(targetBase, targetId, siteCfg, myRouteVersion, connectToken)
+  if (getApiBaseKey(targetBase) !== getPrimaryApiBase() && !siteCfg) {
+    wsConfigWarning.value = lang.value === 'zh'
+      ? '副站 /api/config 加载失败，已暂停建立实时连接。'
+      : 'Failed to load secondary /api/config; live WebSocket paused.'
+    setWsLiveState('failed')
+    return
+  }
+  wsConfigWarning.value = ''
+
+  openWsClient(targetBase, targetId, siteCfg, myRouteVersion, connectToken, startAuthGen, startBaseRevGen)
+}
+
+function retrySecondaryWsConfig() {
+  wsConfigWarning.value = ''
+  clearSiteConfigError(apiBase.value)
+  connectWs()
 }
 
 async function loadHistory(hours) {
@@ -855,14 +1049,18 @@ async function loadHistory(hours) {
   const myRouteVersion = routeVersion
   const myHistorySeq = ++historySeq
   historyLoading.value = true
+  historyFailed.value = false
   try {
     const cfg = await loadConfigOnce()
     if (isUnmounted || myRouteVersion !== routeVersion || myHistorySeq !== historySeq) return
     const rows = await fetchServerHistory(serverId.value, hours, cfg, apiBase.value)
     if (isUnmounted || myRouteVersion !== routeVersion || myHistorySeq !== historySeq) return
     historyRows.value = rows
+    historyFailed.value = false
+    if (!detailFailed.value && !configFailed.value) errorMsg.value = ''
   } catch (err) {
     if (isUnmounted || myRouteVersion !== routeVersion || myHistorySeq !== historySeq || err?.redirecting) return
+    historyFailed.value = true
     errorMsg.value = formatApiError(err, hours)
   } finally {
     if (!isUnmounted && myRouteVersion === routeVersion && myHistorySeq === historySeq) {
@@ -875,6 +1073,9 @@ async function switchRange(hours) {
   if (selectedHours.value === hours) return
   selectedHours.value = hours
   errorMsg.value = ''
+  // Before initial config finishes resolving, lock/merge range selection so
+  // loadInitial fetches only the latest selected range once without duplicating /api/history/all.
+  if (!configResolvedForRoute) return
   await loadHistory(hours)
 }
 
@@ -884,51 +1085,110 @@ function loadInitial() {
   const myDetailVersion = ++detailVersion
   const myHistorySeq = ++historySeq
   const targetBase = apiBase.value
+  const targetId = serverId.value
+  const startAuthGen = getAuthGeneration()
+  const startBaseRevGen = getBaseRevocationGen(targetBase)
+  const isAccessStale = () => (
+    getAuthGeneration() !== startAuthGen ||
+    getBaseRevocationGen(targetBase) !== startBaseRevGen
+  )
+  configResolvedForRoute = false
+  configFailed.value = false
+  detailFailed.value = false
+  historyFailed.value = false
   errorMsg.value = ''
   historyLoading.value = true
+
+  // 0ms prefill from same-session Dashboard memory cache when available;
+  // full /api/server + /api/history/all still run concurrently below.
+  const cachedNode = getCachedServerById(targetId, targetBase)
+  if (cachedNode) {
+    server.value = cachedNode
+    metricsMerger.seed(detailMetricKey(targetBase, targetId), cachedNode)
+    initialLoading.value = false
+  } else {
+    initialLoading.value = true
+  }
 
   const task = (async () => {
     try {
       const cfg = await loadConfigOnce()
-      if (isUnmounted || myRouteVersion !== routeVersion) return
+      if (isUnmounted || myRouteVersion !== routeVersion || isAccessStale()) return
+      configResolvedForRoute = true
+      const requestedHours = selectedHours.value
       const [detailRes, histRes] = await Promise.allSettled([
-        fetchServerDetail(serverId.value, cfg, targetBase),
-        fetchServerHistory(serverId.value, selectedHours.value, cfg, targetBase)
+        fetchServerDetail(targetId, cfg, targetBase),
+        fetchServerHistory(targetId, requestedHours, cfg, targetBase)
       ])
       if (isUnmounted || myRouteVersion !== routeVersion) return
 
+      const detailErr = detailRes.status === 'rejected' && myDetailVersion === detailVersion ? detailRes.reason : null
+      const histErr = histRes.status === 'rejected' && myHistorySeq === historySeq ? histRes.reason : null
+      const isPublicLongHistory401 = (
+        histErr?.status === 401 &&
+        requestedHours > 24 &&
+        getApiBaseKey(targetBase) === getPrimaryApiBase() &&
+        cfg?.is_public === true
+      )
+      const accessRevoked = (
+        isAccessStale() ||
+        detailErr?.status === 401 ||
+        detailErr?.redirecting ||
+        detailErr?.staleAuth ||
+        (histErr?.status === 401 && !isPublicLongHistory401)
+      )
+      if (accessRevoked) {
+        purgeDetailData()
+        if (detailErr) detailFailed.value = true
+        if (histErr) historyFailed.value = true
+        if (detailErr?.redirecting || detailErr?.staleAuth || histErr?.redirecting) return
+        if (detailErr) errorMsg.value = formatApiError(detailErr, requestedHours)
+        else if (histErr) errorMsg.value = formatApiError(histErr, requestedHours)
+        return
+      }
+
       if (detailRes.status === 'fulfilled' && myDetailVersion === detailVersion) {
         const detail = detailRes.value
+        detailFailed.value = false
         if (detail?.sysConfig) {
           syncDetailSysConfig(targetBase, detail.sysConfig)
         }
         nowTick.value = Date.now()
         server.value = detail
-        if (!document.hidden && !wsTimedOut.value && detail) {
+        metricsMerger.seed(detailMetricKey(targetBase, targetId), detail)
+        if (!document.hidden && detail) {
           connectWs()
           startClock()
         }
       }
 
       if (histRes.status === 'fulfilled' && myHistorySeq === historySeq) {
+        historyFailed.value = false
         historyRows.value = histRes.value
       }
 
-      const detailErr = detailRes.status === 'rejected' && myDetailVersion === detailVersion ? detailRes.reason : null
-      const histErr = histRes.status === 'rejected' && myHistorySeq === historySeq ? histRes.reason : null
+      if (detailErr) detailFailed.value = true
+      if (histErr) historyFailed.value = true
       if (detailErr?.redirecting || histErr?.redirecting) return
       if (detailErr) {
-        errorMsg.value = formatApiError(detailErr, selectedHours.value)
+        errorMsg.value = formatApiError(detailErr, requestedHours)
       } else if (histErr) {
-        errorMsg.value = formatApiError(histErr, selectedHours.value)
+        errorMsg.value = formatApiError(histErr, requestedHours)
       }
     } catch (err) {
-      if (isUnmounted || myRouteVersion !== routeVersion || err?.redirecting) return
+      if (err?.status === 401 || err?.redirecting || err?.staleAuth) {
+        purgeDetailData()
+      }
+      if (isUnmounted || myRouteVersion !== routeVersion || err?.redirecting || err?.staleAuth) return
+      configFailed.value = true
       errorMsg.value = formatApiError(err, selectedHours.value)
     } finally {
       if (inFlightInitial === task) inFlightInitial = null
-      if (!isUnmounted && myRouteVersion === routeVersion && myHistorySeq === historySeq) {
-        historyLoading.value = false
+      if (!isUnmounted && myRouteVersion === routeVersion) {
+        initialLoading.value = false
+        if (myHistorySeq === historySeq) {
+          historyLoading.value = false
+        }
       }
     }
   })()
@@ -937,32 +1197,65 @@ function loadInitial() {
   return task
 }
 
-function refreshDetailOnVisible() {
-  if (isUnmounted || document.hidden || wsTimedOut.value) return Promise.resolve()
+function retryFailed() {
+  if (isUnmounted) return Promise.resolve()
+  errorMsg.value = ''
+  if (configFailed.value || (detailFailed.value && historyFailed.value)) {
+    return loadInitial()
+  }
+  if (detailFailed.value) {
+    return refreshDetailOnVisible({ allowWhenTimedOut: true })
+  }
+  if (historyFailed.value) {
+    return loadHistory(selectedHours.value)
+  }
+  return loadInitial()
+}
+
+function refreshDetailOnVisible({ allowWhenTimedOut = false } = {}) {
+  if (isUnmounted || document.hidden) return Promise.resolve()
+  if (!allowWhenTimedOut && isWsTimedOut(apiBase.value)) return Promise.resolve()
   if (inFlightInitial) return inFlightInitial
   if (inFlightRefresh) return inFlightRefresh
 
   const myRouteVersion = routeVersion
   const myDetailVersion = ++detailVersion
   const targetBase = apiBase.value
+  const targetId = serverId.value
+  const startAuthGen = getAuthGeneration()
+  const startBaseRevGen = getBaseRevocationGen(targetBase)
+  const isRefreshStale = () => (
+    getAuthGeneration() !== startAuthGen ||
+    getBaseRevocationGen(targetBase) !== startBaseRevGen
+  )
   const task = (async () => {
     try {
       const cfg = await loadConfigOnce()
-      if (isUnmounted || myRouteVersion !== routeVersion || myDetailVersion !== detailVersion) return
-      const detail = await fetchServerDetail(serverId.value, cfg, targetBase)
-      if (isUnmounted || myRouteVersion !== routeVersion || myDetailVersion !== detailVersion) return
+      if (isUnmounted || myRouteVersion !== routeVersion || myDetailVersion !== detailVersion || isRefreshStale()) return
+      const detail = await fetchServerDetail(targetId, cfg, targetBase)
+      if (isUnmounted || myRouteVersion !== routeVersion || myDetailVersion !== detailVersion || isRefreshStale()) {
+        if (isRefreshStale()) purgeDetailData()
+        return
+      }
+      detailFailed.value = false
+      if (!historyFailed.value && !configFailed.value) errorMsg.value = ''
       if (detail?.sysConfig) {
         syncDetailSysConfig(targetBase, detail.sysConfig)
       }
       nowTick.value = Date.now()
       if (detail) {
         server.value = detail
+        metricsMerger.seed(detailMetricKey(targetBase, targetId), detail)
       }
-      if (!document.hidden && !wsTimedOut.value && server.value) {
+      if (!document.hidden && !isWsTimedOut(targetBase) && server.value) {
         connectWs()
       }
     } catch (err) {
-      if (isUnmounted || myRouteVersion !== routeVersion || myDetailVersion !== detailVersion || err?.redirecting) return
+      if (err?.status === 401 || err?.redirecting || err?.staleAuth) {
+        purgeDetailData()
+      }
+      if (isUnmounted || myRouteVersion !== routeVersion || myDetailVersion !== detailVersion || err?.redirecting || err?.staleAuth) return
+      detailFailed.value = true
       errorMsg.value = formatApiError(err, selectedHours.value)
     } finally {
       if (inFlightRefresh === task) inFlightRefresh = null
@@ -974,26 +1267,34 @@ function refreshDetailOnVisible() {
 }
 
 function resumeWs() {
+  const targetBase = apiBase.value
+  const needsRestSync = wasWsHiddenWhileTimedOut(targetBase)
+  clearWsTimedOut(targetBase)
   wsTimedOut.value = false
-  if (wsClient && !hiddenWhileTimedOut) {
+  if (needsRestSync) {
+    // Experienced hidden -> visible while timed out: sync single-node REST once before reconnecting WS.
+    refreshDetailOnVisible({ allowWhenTimedOut: true })
+    return
+  }
+  if (wsClient) {
     wsClient.resumeAfterTimeout()
     return
   }
-  hiddenWhileTimedOut = false
   connectWs()
 }
 
 function handleVisibilityChange() {
+  const targetBase = apiBase.value
   if (document.hidden) {
     stopClock()
-    if (wsTimedOut.value) {
-      hiddenWhileTimedOut = true
+    if (isWsTimedOut(targetBase)) {
+      markWsHiddenWhileTimedOut(targetBase)
     }
     disconnectWs()
   } else {
     nowTick.value = Date.now()
     startClock()
-    if (!wsTimedOut.value) {
+    if (!isWsTimedOut(targetBase)) {
       // Rule 5: Only refresh single-node detail & reconnect WS; never re-query /api/history/all
       refreshDetailOnVisible()
     }
@@ -1007,12 +1308,13 @@ watch(
     routeVersion += 1
     detailVersion += 1
     historySeq += 1
+    configResolvedForRoute = false
     inFlightInitial = null
     inFlightRefresh = null
     wsTimedOut.value = false
-    hiddenWhileTimedOut = false
     disconnectWs()
     setWsLiveState('idle', 0)
+    metricsMerger.reset()
     server.value = null
     historyRows.value = []
     errorMsg.value = ''
@@ -1060,6 +1362,13 @@ onBeforeUnmount(() => {
 }
 .detail-hero {
   margin-bottom: 14px;
+}
+.detail-skel {
+  opacity: 0.65;
+}
+.skel-bar {
+  border-radius: 4px;
+  background: var(--muted);
 }
 .hero-top {
   display: flex;

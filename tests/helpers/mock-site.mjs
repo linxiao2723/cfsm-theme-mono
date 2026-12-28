@@ -154,7 +154,7 @@ export async function mockSite(t, options = {}) {
     }
     const authorized = entry.authorization === `Bearer ${jwt}`
     const fresh = verified && entry.credential === verified.token && now < verified.expiresAt
-    if (route && await route({ entry, url, json, authorized, fresh })) return
+    if (route && await route({ entry, url, json, res, authorized, fresh })) return
 
     if (entry.token && entry.credential) return json(400, { error: 'Do not send both Turnstile headers' })
     if (!turnstile && (entry.token || entry.credential)) return json(400, { error: 'Turnstile is disabled' })
@@ -184,7 +184,12 @@ export async function mockSite(t, options = {}) {
     if (turnstile && (!fresh || entry.token)) return json(403, { error: 'Verification required' })
     if (entry.path === '/api/servers') {
       const servers = authorized && hiddenNode ? [node, hiddenNode] : [node]
-      return json(200, { data: { servers, stats: { total: servers.length, online: servers.length },
+      const online = servers.filter((s) => {
+        const raw = Number(s.last_updated || s.report_timestamp || 0)
+        const ts = raw > 0 && raw < 1e12 ? raw * 1000 : raw
+        return ts ? (Date.now() - ts) < 300000 : s.is_online !== false
+      }).length
+      return json(200, { data: { servers, stats: { total: servers.length, online, offline: servers.length - online },
         regionStats: { cn: servers.length }, latestReportUpdates: [], sysConfig: runtime } })
     }
     if (entry.path === '/api/server' && entry.query.id === node.id) {

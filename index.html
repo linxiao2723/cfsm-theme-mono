@@ -10,199 +10,145 @@
   <meta name="csp-static" content="__CFSM_CSP_STATIC__" />
   <title>Server Monitor</title>
   <script>
-    // Boot fast path: apply the saved theme before first paint and start the
-    // config/servers requests while the JS bundle is still downloading.
-    // src/utils/api.js consumes successful results from window.__cfsmEarlyBoot
-    // and falls back to its normal auth/Turnstile flow for anything else.
     (function () {
       try {
-        var root = document.documentElement
-        var appearance = ''
-        try { appearance = localStorage.getItem('cfsm_mono_appearance') || '' } catch (e) {}
-        var dark = appearance === 'dark' ||
-          (appearance !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
-        root.classList.toggle('dark', !!dark)
-        var glass = 'enhanced'
+        var r = document.documentElement, ap = ''
+        try { ap = localStorage.getItem('cfsm_mono_appearance') || '' } catch (e) {}
+        r.classList.toggle('dark', !!(ap === 'dark' || (ap !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)))
+        var g = 'enhanced'
         try {
-          var opts = JSON.parse(localStorage.getItem('cfsm_mono_theme_options') || '{}')
-          if (opts && typeof opts === 'object') {
-            var v = String(opts.liquidGlass).trim().toLowerCase()
-            if (['off', 'standard', 'enhanced'].includes(opts.glassMode)) glass = opts.glassMode
-            else if (v === 'false' || v === '0') glass = 'off'
+          var o = JSON.parse(localStorage.getItem('cfsm_mono_theme_options') || '{}')
+          if (o && typeof o === 'object') {
+            var v = String(o.liquidGlass).trim().toLowerCase()
+            if (['off', 'standard', 'enhanced'].indexOf(o.glassMode) >= 0) g = o.glassMode
+            else if (v === 'false' || v === '0') g = 'off'
           }
         } catch (e) {}
-        root.dataset.glass = glass
-        root.classList.toggle('liquid-glass', glass !== 'off')
+        r.dataset.glass = g
+        r.classList.toggle('liquid-glass', g !== 'off')
+        r.dataset.bootRoute = /^#\/server\//.test(window.location.hash || '') ? 'detail' : 'dashboard'
       } catch (e) {}
-
       try {
-        var meta = document.querySelector('meta[name="apiBase"]') || document.querySelector('meta[name="api-base"]')
-        var raw = meta ? (meta.getAttribute('content') || '') : ''
-        function normalize(value) {
-          value = (value || '').trim()
-          if (!/^https?:\/\//i.test(value)) return ''
+        var m = document.querySelector('meta[name="apiBase"]') || document.querySelector('meta[name="api-base"]')
+        var raw = m ? (m.getAttribute('content') || '') : ''
+        function norm(v) {
+          v = (v || '').trim()
+          if (!/^https?:\/\//i.test(v)) return ''
           try {
-            var url = new URL(value)
-            if (url.username || url.password || url.search || url.hash) return ''
-            return url.origin + url.pathname.replace(/\/+$/, '')
+            var u = new URL(v)
+            if (u.username || u.password || u.search || u.hash) return ''
+            return u.origin + u.pathname.replace(/\/+$/, '')
           } catch (e) { return '' }
         }
-        var bases = raw.split(',').map(normalize).filter(Boolean)
+        var bases = raw.split(',').map(norm).filter(Boolean)
         if (!bases.length) bases = [window.location.origin.replace(/\/+$/, '')]
-        bases = bases.filter(function (base, index) { return bases.indexOf(base) === index })
-
-        bases.forEach(function (base) {
+        bases = bases.filter(function (b, i) { return bases.indexOf(b) === i })
+        var hinted = {}
+        bases.forEach(function (b) {
           try {
-            var origin = new URL(base).origin
-            if (origin !== window.location.origin) {
-              var link = document.createElement('link')
-              link.rel = 'preconnect'
-              link.href = origin
-              link.crossOrigin = 'use-credentials'
-              document.head.appendChild(link)
+            var o = new URL(b).origin
+            if (o !== window.location.origin && !hinted[o]) {
+              hinted[o] = true
+              var d = document.createElement('link'); d.rel = 'dns-prefetch'; d.href = o; document.head.appendChild(d)
+              var p = document.createElement('link'); p.rel = 'preconnect'; p.href = o; p.crossOrigin = 'use-credentials'; document.head.appendChild(p)
             }
           } catch (e) {}
         })
-
-        function isSecure(base) {
+        function isSec(b) {
           try {
-            var url = new URL(base)
-            if (url.protocol === 'https:') return true
-            if (url.protocol !== 'http:') return false
-            return ('http://' + url.host) === window.location.origin ||
-              ['localhost', '127.0.0.1', '[::1]'].indexOf(url.hostname) >= 0
+            var u = new URL(b)
+            if (u.protocol === 'https:') return true
+            if (u.protocol !== 'http:') return false
+            return ('http://' + u.host) === window.location.origin || ['localhost', '127.0.0.1', '[::1]'].indexOf(u.hostname) >= 0
           } catch (e) { return false }
         }
-        function verifiedKey(base) {
-          return window.location.origin.replace(/\/+$/, '') === base
-            ? 'cfsm_turnstile_verified'
-            : 'cfsm_turnstile_verified::' + base
-        }
+        function sameOrg(b) { try { return new URL(b).origin === window.location.origin } catch (e) { return false } }
         var jwt = ''
         try { jwt = localStorage.getItem('jwt_token') || '' } catch (e) {}
-
-        var requests = {}
-        var controllers = {}
-        function doFetch(base, path) {
-          var sendCredentials = isSecure(base)
-          var headers = {}
-          if (sendCredentials && jwt) headers.Authorization = 'Bearer ' + jwt
-          if (sendCredentials) {
-            try {
-              var verified = localStorage.getItem(verifiedKey(base)) || ''
-              if (verified) headers['X-Turnstile-Verified'] = verified
-            } catch (e) {}
-          }
-          var controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-          if (controller) controllers[base + path] = controller
-          return fetch(base + path, {
-            method: 'GET',
-            headers: headers,
-            credentials: sendCredentials ? 'include' : 'omit',
-            signal: controller ? controller.signal : undefined
+        var reqs = {}
+        bases.forEach(function (b, i) {
+          var cred = isSec(b), h = {}
+          if (cred && jwt && (i === 0 || sameOrg(b))) h.Authorization = 'Bearer ' + jwt
+          reqs[b + '/api/config'] = fetch(b + '/api/config', {
+            method: 'GET', headers: h, credentials: cred ? 'include' : 'omit'
           }).then(function (res) {
-            return res.text().then(function (text) {
-              var data = null
-              try { data = text ? JSON.parse(text) : null } catch (e) { data = text }
-              return { status: res.status, data: data }
+            return res.text().then(function (t) {
+              var data = null, pf = false
+              if (t) { try { data = JSON.parse(t) } catch (e) { pf = true; data = t } }
+              return { status: res.status, data: data, parseFailed: pf }
             })
-          }).catch(function () { return { status: 0, data: null } })
-        }
-        function start(base, path) {
-          requests[base + path] = doFetch(base, path)
-        }
-
-        // Config and servers start in parallel: on real deployments the
-        // config round-trip is often the slowest part of a cold open, and
-        // serializing the list behind it doubles the wait. The servers
-        // request is speculative only — the Worker still enforces auth and
-        // Turnstile server-side (401/403 with no data when access is not
-        // granted), and the app consumes a 200 result only after the
-        // config flow has confirmed access (redirect/challenge handling
-        // runs first), so nothing is shown earlier than before.
-        var isDetailRoute = /^#\/server\//.test(window.location.hash || '')
-        bases.forEach(function (base) {
-          start(base, '/api/config')
-          if (!isDetailRoute) start(base, '/api/servers')
+          }).catch(function () { return { status: 0, data: null, parseFailed: false } })
         })
-        window.__cfsmEarlyBoot = { startedAt: Date.now(), bases: bases, requests: requests, controllers: controllers, cancelled: {} }
+        window.__cfsmEarlyBoot = { startedAt: Date.now(), bases: bases, requests: reqs }
       } catch (e) {}
     })()
   </script>
   <style>
-    /* Critical first-paint styles: enough to render the boot skeleton with
-       the final layout metrics before the theme stylesheet arrives. */
-    html, body { margin: 0; padding: 0; }
-    body {
-      background-color: oklch(0.978 0 0);
-      color: oklch(0.16 0 0);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-      min-height: 100vh;
-    }
-    html.dark body { background-color: oklch(0.13 0 0); color: oklch(0.97 0 0); }
-    .boot-header {
-      height: 56px;
-      border-bottom: 1px solid oklch(0 0 0 / 9%);
-      display: flex;
-      align-items: center;
-    }
-    html.dark .boot-header { border-bottom-color: oklch(1 0 0 / 11%); }
-    .boot-container { width: 100%; max-width: 1400px; margin: 0 auto; padding: 0 20px; box-sizing: border-box; }
-    .boot-brand { display: flex; align-items: center; gap: 8px; font-size: 15.5px; font-weight: 600; }
-    .boot-dot { width: 8px; height: 8px; border-radius: 50%; background: oklch(0.72 0.17 150); flex-shrink: 0; }
-    .boot-summary { height: 104px; margin-top: 16px; border-radius: 16px; }
-    .boot-toolbar { height: 34px; margin-top: 14px; border-radius: 10px; }
-    .boot-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 13px; margin-top: 14px; }
-    .boot-card { min-height: 210px; border-radius: 16px; padding: 16px; box-sizing: border-box; }
-    .boot-line { border-radius: 4px; }
-    .boot-shimmer {
-      background-color: oklch(1 0 0);
-      border: 1px solid oklch(0 0 0 / 9%);
-    }
-    html.dark .boot-shimmer { background-color: oklch(0.185 0 0); border-color: oklch(1 0 0 / 11%); }
-    .boot-line { background-color: oklch(0.935 0 0); }
-    html.dark .boot-line { background-color: oklch(0.255 0 0); }
-    @media (max-width: 1280px) { .boot-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-    @media (max-width: 960px) { .boot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-    @media (max-width: 640px) { .boot-grid { grid-template-columns: 1fr; } }
-    @media (prefers-reduced-motion: no-preference) {
-      .boot-shimmer { animation: boot-pulse 1.6s ease-in-out infinite; }
-      @keyframes boot-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
-    }
+    html,body{margin:0;padding:0}
+    body{background:oklch(0.978 0 0);color:oklch(0.16 0 0);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;min-height:100vh}
+    html.dark body{background:oklch(0.13 0 0);color:oklch(0.97 0 0)}
+    html.liquid-glass body{background:oklch(0.946 0 0)}
+    html.liquid-glass.dark body{background:oklch(0.105 0 0)}
+    html[data-glass="enhanced"] body{background:#e1e4e7}
+    html[data-glass="enhanced"].dark body{background:#121316}
+    .bc{width:100%;max-width:1400px;margin:0 auto;padding:0 20px;box-sizing:border-box}
+    .bh{border-bottom:1px solid oklch(0 0 0/9%);background:oklch(0.978 0 0/84%)}
+    html.dark .bh{border-bottom-color:oklch(1 0 0/11%);background:oklch(0.13 0 0/84%)}
+    .bhi{height:56px;display:flex;align-items:center}
+    html.liquid-glass[data-glass="enhanced"] .bh{margin:12px auto 0;width:min(1360px,100% - 40px);border:0;background:transparent}
+    html.liquid-glass[data-glass="enhanced"] .bhi{padding:0 12px 0 20px;border-radius:28px;border:1px solid oklch(0 0 0/7%);background:rgb(255 255 255/48%);box-shadow:inset 0 1px 1px rgb(255 255 255/94%),0 4px 16px #0001}
+    html.liquid-glass[data-glass="enhanced"].dark .bhi{border-color:oklch(1 0 0/12%);background:rgb(31 32 36/59%);box-shadow:inset 0 1px 1px rgb(255 255 255/28%),0 4px 16px #0003}
+    .bb{display:flex;align-items:center;gap:8px;font-size:15.5px;font-weight:600}
+    .bd{width:7px;height:7px;border-radius:50%;background:oklch(0.6 0.16 150);flex-shrink:0}
+    html.dark .bd{background:oklch(0.72 0.17 150)}
+    .bs{background:oklch(1 0 0);border:1px solid oklch(0 0 0/9%);border-radius:10px;box-sizing:border-box}
+    html.dark .bs{background:oklch(0.185 0 0);border-color:oklch(1 0 0/11%)}
+    html.liquid-glass .bs{border-radius:16px;background:oklch(1 0 0/62%);border-color:oklch(0 0 0/7%)}
+    html.liquid-glass.dark .bs{background:oklch(0.22 0 0/56%);border-color:oklch(1 0 0/12%)}
+    .bl{border-radius:4px;background:oklch(0.935 0 0)}
+    html.dark .bl{background:oklch(0.255 0 0)}
+    .bsg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:20px 0 16px}
+    .bsc{min-height:104px}
+    .btb{height:36px;margin-bottom:14px}
+    .bg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px}
+    .bk{min-height:210px;padding:15px}
+    .bvd{display:none;padding-top:18px}
+    html[data-boot-route="detail"] .bvh{display:none}
+    html[data-boot-route="detail"] .bvd{display:block}
+    .bdt{height:34px;margin-bottom:14px}
+    .bdh{min-height:126px;margin-bottom:14px;padding:16px}
+    .bdm{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px}
+    .bmt{min-height:76px}
+    .bcg{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+    .bch{min-height:240px}
+    @media(max-width:1280px){.bg{grid-template-columns:repeat(3,minmax(0,1fr))}}
+    @media(max-width:1024px){.bsg,.bdm{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(max-width:960px){.bg{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(max-width:900px){.bcg{grid-template-columns:1fr}}
+    @media(max-width:640px){.bc{padding:0 14px}.bhi{height:52px}html.liquid-glass[data-glass="enhanced"] .bh{width:calc(100% - 20px);margin-top:8px}html.liquid-glass[data-glass="enhanced"] .bhi{padding:0 8px 0 14px}html[data-glass="enhanced"] .bsg{gap:8px;margin:12px 0}html[data-glass="enhanced"] .bsc{min-height:88px}.bg{grid-template-columns:1fr}}
+    @media(max-width:560px){.bsg,.bdm{grid-template-columns:1fr}}
+    @media(min-width:350px) and (max-width:560px){html[data-glass="enhanced"] .bsg{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(prefers-reduced-motion:no-preference){.bs{animation:bp 1.6s ease-in-out infinite}@keyframes bp{0%,100%{opacity:1}50%{opacity:.6}}}
   </style>
 </head>
 <body>
   <div id="boot-skeleton" aria-hidden="true">
-    <div class="boot-header">
-      <div class="boot-container">
-        <div class="boot-brand"><span class="boot-dot"></span><span>Server Monitor</span></div>
+    <div class="bh"><div class="bc bhi"><div class="bb"><span class="bd"></span><span>Server Monitor</span></div></div></div>
+    <div class="bc bvh">
+      <div class="bsg"><div class="bsc bs"></div><div class="bsc bs"></div><div class="bsc bs"></div><div class="bsc bs"></div></div>
+      <div class="btb bs"></div>
+      <div class="bg">
+        <div class="bk bs"><div class="bl" style="height:16px;width:55%"></div><div class="bl" style="height:12px;width:40%;margin-top:10px"></div><div class="bl" style="height:80px;margin-top:14px"></div></div>
+        <div class="bk bs"><div class="bl" style="height:16px;width:55%"></div><div class="bl" style="height:12px;width:40%;margin-top:10px"></div><div class="bl" style="height:80px;margin-top:14px"></div></div>
+        <div class="bk bs"><div class="bl" style="height:16px;width:55%"></div><div class="bl" style="height:12px;width:40%;margin-top:10px"></div><div class="bl" style="height:80px;margin-top:14px"></div></div>
+        <div class="bk bs"><div class="bl" style="height:16px;width:55%"></div><div class="bl" style="height:12px;width:40%;margin-top:10px"></div><div class="bl" style="height:80px;margin-top:14px"></div></div>
       </div>
     </div>
-    <div class="boot-container">
-      <div class="boot-summary boot-shimmer"></div>
-      <div class="boot-toolbar boot-shimmer"></div>
-      <div class="boot-grid">
-        <div class="boot-card boot-shimmer">
-          <div class="boot-line" style="height:16px;width:55%"></div>
-          <div class="boot-line" style="height:12px;width:40%;margin-top:10px"></div>
-          <div class="boot-line" style="height:80px;margin-top:14px"></div>
-        </div>
-        <div class="boot-card boot-shimmer">
-          <div class="boot-line" style="height:16px;width:55%"></div>
-          <div class="boot-line" style="height:12px;width:40%;margin-top:10px"></div>
-          <div class="boot-line" style="height:80px;margin-top:14px"></div>
-        </div>
-        <div class="boot-card boot-shimmer">
-          <div class="boot-line" style="height:16px;width:55%"></div>
-          <div class="boot-line" style="height:12px;width:40%;margin-top:10px"></div>
-          <div class="boot-line" style="height:80px;margin-top:14px"></div>
-        </div>
-        <div class="boot-card boot-shimmer">
-          <div class="boot-line" style="height:16px;width:55%"></div>
-          <div class="boot-line" style="height:12px;width:40%;margin-top:10px"></div>
-          <div class="boot-line" style="height:80px;margin-top:14px"></div>
-        </div>
-      </div>
+    <div class="bc bvd">
+      <div class="bdt bs"></div>
+      <div class="bdh bs"><div class="bl" style="height:22px;width:36%"></div><div class="bl" style="height:14px;width:72%;margin-top:16px"></div><div class="bl" style="height:14px;width:58%;margin-top:10px"></div></div>
+      <div class="bdm"><div class="bmt bs"></div><div class="bmt bs"></div><div class="bmt bs"></div><div class="bmt bs"></div></div>
+      <div class="bcg"><div class="bch bs"></div><div class="bch bs"></div></div>
     </div>
   </div>
   <div id="app"></div>

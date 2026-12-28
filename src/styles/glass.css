@@ -65,10 +65,19 @@ html[data-glass="enhanced"] .btn:active {
   transform: scale(.95);
 }
 
-html[data-glass="enhanced"] .summary-card,
-html[data-glass="enhanced"] body.has-custom-bg .summary-card {
+html[data-glass="enhanced"] .summary-card {
   -webkit-backdrop-filter: blur(8px) saturate(135%);
   backdrop-filter: blur(6px) saturate(135%) var(--mono-lens, blur(0));
+}
+
+html[data-glass="enhanced"] body.has-custom-bg :is(.summary-card, .card, .panel, .table-wrap, .banner) {
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  backdrop-filter: blur(18px) saturate(165%) var(--mono-lens, blur(0));
+}
+
+html[data-glass="enhanced"] body.has-custom-bg .header-inner {
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  backdrop-filter: blur(18px) saturate(165%) var(--mono-lens, blur(0));
 }
 
 .toolbar-right, .toolbar-right .search-input { min-width: 0; }
@@ -87,8 +96,8 @@ html[data-glass="enhanced"] .toolbar .search-input:focus {
 }
 
 html[data-glass="enhanced"] body.has-custom-bg :is(.header-inner, .toolbar, .detail-topbar) {
-  --optical-tint: color-mix(in srgb, var(--card) 75%, transparent);
-  --well: color-mix(in srgb, var(--surface-subtle) 82%, transparent);
+  --optical-tint: color-mix(in srgb, var(--card) 84%, transparent);
+  --well: color-mix(in srgb, var(--surface-subtle) 86%, transparent);
 }
 
 html[data-glass="enhanced"] .segments {
@@ -242,32 +251,10 @@ html[data-glass="enhanced"] .modal-backdrop:not(.turnstile-backdrop) {
   html[data-glass="enhanced"] .range-scroll { flex: 1 1 100%; }
 }
 
-@media (max-width: 440px) {
-  html[data-glass="enhanced"] .header-actions a.header-btn { width: 32px; padding: 0; }
-  html[data-glass="enhanced"] .header-actions a.header-btn span,
-  html[data-glass="enhanced"] .brand-group:has(.ws-pill) .brand-btn .status-dot { display: none; }
-  html[data-glass="enhanced"] .header-actions { gap: 4px; }
-}
-
-@media (max-height: 560px), (max-width: 640px) {
-  html[data-glass="enhanced"] .summary-grid { gap: 8px; margin: 12px 0; }
-  html[data-glass="enhanced"] .summary-card { padding: 10px 12px; min-height: 88px; }
-  html[data-glass="enhanced"] .sparkline-wrap { height: 32px; }
-}
-
-@media (min-width: 350px) and (max-width: 560px) {
-  html[data-glass="enhanced"] .summary-grid[aria-label="Cluster Summary"] {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  html[data-glass="enhanced"] .summary-label { gap: 4px; flex-wrap: wrap; }
-  html[data-glass="enhanced"] .summary-label .live-speed-pair {
-    align-items: flex-start;
-    flex-direction: row;
-    flex-wrap: wrap;
-    gap: 2px 6px;
-  }
-  html[data-glass="enhanced"] .summary-label .summary-badge { white-space: nowrap; }
-  html[data-glass="enhanced"] .summary-card .sparkline-wrap { height: 22px; }
+@media (max-height: 560px) {
+  .summary-grid { gap: 8px; margin: 12px 0; }
+  .summary-card { padding: 10px 12px; min-height: 88px; }
+  .sparkline-wrap { height: 32px; }
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {

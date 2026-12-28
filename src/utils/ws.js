@@ -1,24 +1,30 @@
 import { isCrossOrigin, isSecureCredentialUrl, isTrustedApiBase, resolveTrustedApiBase } from './config.js'
-import { getJwtToken } from './http.js'
+import { clearWsTimedOut, getJwtToken, isWsTimedOut, markWsHiddenWhileTimedOut, markWsTimedOut, resetWsTimeoutState, shouldSendJwt, wasWsHiddenWhileTimedOut } from './http.js'
 
 const MAX_RETRIES = 8
 const BASE_DELAY_MS = 1500
 const MAX_DELAY_MS = 30000
-const MAX_SUBSCRIPTION_IDS = 500
+const STABLE_CONNECTION_MS = 5000
+export const MAX_SUBSCRIPTION_IDS = 500
 const VALID_SERVER_ID = /^[A-Za-z0-9._:-]{1,64}$/
+
+export { clearWsTimedOut, isWsTimedOut, markWsHiddenWhileTimedOut, markWsTimedOut, resetWsTimeoutState, wasWsHiddenWhileTimedOut }
 
 function toWsOrigin(apiBase) {
   return apiBase.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://')
 }
 
 export class CFSMWebSocketClient {
-  constructor({ apiBase, scope, ids = [], timeoutMinutes = 0, onBatchUpdate, onStatusChange, onTimeoutPrompt }) {
+  constructor({ apiBase, scope, ids = [], timeoutMinutes = 0, siteConfig = null, onBatchUpdate, onStatusChange, onTimeoutPrompt }) {
     this.apiBase = resolveTrustedApiBase(apiBase)
     this.scope = scope // 'all' or serverId
-    this.ids = scope === 'all' && Array.isArray(ids)
-      ? ids.filter((id) => typeof id === 'string' && VALID_SERVER_ID.test(id)).slice(0, MAX_SUBSCRIPTION_IDS)
+    const validIds = scope === 'all' && Array.isArray(ids)
+      ? ids.filter((id) => typeof id === 'string' && VALID_SERVER_ID.test(id))
       : []
+    this.ids = validIds.slice(0, MAX_SUBSCRIPTION_IDS)
+    this.truncatedIdsCount = Math.max(0, validIds.length - this.ids.length)
     this.timeoutMinutes = Number(timeoutMinutes || 0)
+    this.siteConfig = siteConfig
     this.onBatchUpdate = onBatchUpdate
     this.onStatusChange = onStatusChange
     this.onTimeoutPrompt = onTimeoutPrompt
@@ -27,6 +33,7 @@ export class CFSMWebSocketClient {
     this.retryCount = 0
     this.retryTimer = null
     this.timeoutTimer = null
+    this.stableTimer = null
     this.closedByUser = false
     this.timedOut = false
   }
@@ -39,6 +46,10 @@ export class CFSMWebSocketClient {
     this._open()
   }
 
+  _markMessageReceived() {
+    this.hasReceivedMessage = true
+  }
+
   _armSessionTimeout() {
     if (this.timeoutTimer) {
       clearTimeout(this.timeoutTimer)
@@ -47,6 +58,7 @@ export class CFSMWebSocketClient {
     if (this.timeoutMinutes > 0) {
       this.timeoutTimer = setTimeout(() => {
         this.timedOut = true
+        markWsTimedOut(this.apiBase)
         this.disconnect(true)
         this.onStatusChange?.('timeout')
         this.onTimeoutPrompt?.()
@@ -55,6 +67,7 @@ export class CFSMWebSocketClient {
   }
 
   resumeAfterTimeout() {
+    clearWsTimedOut(this.apiBase)
     this.timedOut = false
     this.connect()
   }
@@ -70,8 +83,9 @@ export class CFSMWebSocketClient {
     const params = new URLSearchParams()
     params.set('subscribe', this.scope)
 
-    // Same-origin uses the cfsm_auth cookie.
-    if (isCrossOrigin(this.apiBase) && isTrustedApiBase(this.apiBase)) {
+    // Same-origin uses the cfsm_auth cookie; cross-origin only attaches JWT for
+    // primary or confirmed-private secondary sites (never cross-origin public secondaries).
+    if (isCrossOrigin(this.apiBase) && isTrustedApiBase(this.apiBase) && shouldSendJwt(this.apiBase, this.siteConfig)) {
       const jwt = getJwtToken()
       if (jwt) params.set('token', jwt)
     }
@@ -90,7 +104,14 @@ export class CFSMWebSocketClient {
 
     socket.onopen = () => {
       if (this.ws !== socket) return
-      this.retryCount = 0
+      // Do not clear retryCount on open or single messages; require continuous
+      // >= 5s connection stability so flapping open->subscribed->close(1006)
+      // loops cannot bypass the 8-retry exponential backoff cap.
+      if (this.stableTimer) clearTimeout(this.stableTimer)
+      this.stableTimer = setTimeout(() => {
+        this.stableTimer = null
+        if (this.ws === socket) this.retryCount = 0
+      }, STABLE_CONNECTION_MS)
       this._armSessionTimeout()
       this.onStatusChange?.('connected')
       if (this.scope === 'all') {
@@ -110,8 +131,12 @@ export class CFSMWebSocketClient {
         const msg = JSON.parse(event.data)
         if (!msg || typeof msg !== 'object') return
         if (msg.type === 'ping') {
+          this._markMessageReceived()
           socket.send(JSON.stringify({ type: 'pong', ts: Date.now() }))
+        } else if (msg.type === 'pong' || msg.type === 'subscribed') {
+          this._markMessageReceived()
         } else if (msg.type === 'batchUpdate' && Array.isArray(msg.updates)) {
+          this._markMessageReceived()
           this.onBatchUpdate?.(msg.updates, msg.ts || Date.now())
         }
       } catch {
@@ -160,6 +185,10 @@ export class CFSMWebSocketClient {
     if (this.timeoutTimer) {
       clearTimeout(this.timeoutTimer)
       this.timeoutTimer = null
+    }
+    if (this.stableTimer) {
+      clearTimeout(this.stableTimer)
+      this.stableTimer = null
     }
   }
 

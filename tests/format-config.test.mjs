@@ -7,11 +7,11 @@ import {
   isTrustedApiBase, normalizeApiBase, resolveTrustedApiBase
 } from '../src/utils/config.js'
 import {
-  formatBillingPrice, formatCompactNumber, formatExpiry, formatPrice, formatTrafficCalcType, getCountryCode,
+  formatBillingPrice, formatCompactNumber, formatRelativeAgo, formatExpiry, formatPrice, formatTrafficCalcType, getCountryCode,
   getOsIconFile, getTrafficUsageBytes, hasEverReported, isNewerVersion, isServerOnline, normalizeTimestamp,
   parseProbeMetric, parseServerTags, parseTrafficLimitBytes, renewExpireDateIfNeeded
 } from '../src/utils/format.js'
-import { extractSampleMetrics, mergeServerMetrics } from '../src/utils/metrics.js'
+import { createIncrementalMetricsMerger, extractSampleMetrics, isValidDiskIo, mergeServerMetrics, replayReportSamples } from '../src/utils/metrics.js'
 import { browserGlobals, upstreamPublic } from './helpers/fixtures.mjs'
 
 test('server tags are trimmed, unique and in first-seen order for strings and arrays', () => {
@@ -305,4 +305,108 @@ test('out-of-order WS samples record their actual timestamp without rolling back
   assert.equal(next.report_timestamp, time + 40000)
   assert.equal(next.sample_timestamp, time + 10000)
   assert.equal(first.sample_timestamp, time, 'the original snapshot remains untouched')
+})
+
+test('isServerOnline strictly prioritizes last_updated (< 5m) and ignores timestamp', () => {
+  const now = 1770000600000
+  // Fresh last_updated stays online even with stale timestamp
+  assert.equal(isServerOnline({ last_updated: now - 60000, timestamp: now - 900000 }, now), true)
+  // Stale last_updated is offline even if timestamp is fresh
+  assert.equal(isServerOnline({ last_updated: now - 360000, timestamp: now - 1000 }, now), false)
+  // timestamp alone does not mark a server online
+  assert.equal(isServerOnline({ timestamp: now - 1000 }, now), false)
+})
+
+test('createIncrementalMetricsMerger prevents out-of-order field rollbacks, filters unknown keys, and validates disk', () => {
+  const t0 = 1770000000000
+  const base = { id: 'n1', cpu: 10, ram_used: 100, last_updated: t0, disk: { read_bps: 500, write_bps: 0 } }
+  const merger = createIncrementalMetricsMerger()
+  merger.seed('n1', base)
+
+  // Newer CPU + unknown/injected keys + all-zero disk
+  const r1 = merger.mergeSamples('n1', base, [
+    { ts: t0 + 5000, data: { cpu: 80, evil_key: 'x', note: 'secret', id: 'hijack', disk: { read_bps: 0, write_bps: 0 } } }
+  ])
+  assert.equal(r1.changed, true)
+  assert.equal(r1.server.cpu, 80)
+  assert.equal(r1.server.id, 'n1')
+  assert.equal('evil_key' in r1.server, false)
+  assert.equal('note' in r1.server, false)
+  assert.deepEqual(r1.server.disk, { read_bps: 500, write_bps: 0 }, 'all-zero disk must not overwrite valid disk')
+
+  // Out-of-order sample: older CPU (t0 + 2000) must be rejected, but newer-than-t0 ram_used (t0 + 2000) is accepted
+  const r2 = merger.mergeSamples('n1', r1.server, [
+    { ts: t0 + 2000, data: { cpu: 15, ram_used: 256 } }
+  ])
+  assert.equal(r2.changed, true)
+  assert.equal(r2.server.cpu, 80, 'older CPU must not overwrite newer CPU')
+  assert.equal(r2.server.ram_used, 256, 'newer per-field ram_used still applies')
+
+  // REST replay uses per-field timestamp protection against older replay packets
+  const replayed = replayReportSamples(r2.server, [
+    { serverId: 'n1', reportTs: t0 + 1000, samples: [{ ts: t0 + 1000, data: { cpu: 5, ram_used: 50 } }] },
+    { serverId: 'n1', reportTs: t0 + 8000, samples: [{ ts: t0 + 8000, data: { cpu: 65 } }] }
+  ], 'n1')
+  assert.equal(replayed.cpu, 65)
+  assert.equal(replayed.ram_used, 256)
+  assert.equal(isValidDiskIo({ read_bps: 0, write_bps: 0, util: 0 }), false)
+  assert.equal(isValidDiskIo({ read_bps: 128 }), true)
+})
+
+test('mergeServerMetrics refreshes _searchHay and _group when searchable fields update via WS', () => {
+  const t0 = 1770000000000
+  const initial = {
+    id: 'n1', name: 'Old Node', region: 'US', os: 'Ubuntu 22', server_group: 'Prod',
+    _group: 'Prod', _searchHay: 'old node us ubuntu 22 prod'
+  }
+  const updated = mergeServerMetrics(initial, { name: 'Tokyo Edge', region: 'JP', os: 'Debian 12', server_group: 'Asia' }, t0)
+  assert.equal(updated._group, 'Asia')
+  assert.ok(updated._searchHay.includes('tokyo edge'))
+  assert.ok(updated._searchHay.includes('jp'))
+  assert.ok(updated._searchHay.includes('debian 12'))
+  assert.ok(updated._searchHay.includes('asia'))
+
+  // Pure CPU update keeps _searchHay untouched without breaking it
+  const cpuOnly = mergeServerMetrics(updated, { cpu: 55 }, t0 + 5000)
+  assert.equal(cpuOnly._searchHay, updated._searchHay)
+})
+
+test('mergeServerMetrics tracks independent _probeFieldTs only for probe keys present in incoming sample', () => {
+  const t0 = 1770000000000
+  const base = { id: 'n1', cpu: 10, ping_ct: false }
+  // Pure CPU WS frame must NOT stamp _probeFieldTs.ping_ct
+  const afterCpu = mergeServerMetrics(base, { cpu: 45 }, t0 + 5000)
+  assert.equal(afterCpu._probeFieldTs, undefined, 'CPU-only sample must not stamp _probeFieldTs')
+
+  // Probe WS frame stamps only the keys actually present in the sample
+  const afterPing = mergeServerMetrics(afterCpu, { ping_ct: 24, loss_cu: 1 }, t0 + 8000)
+  assert.deepEqual(afterPing._probeFieldTs, { ping_ct: t0 + 8000, loss_cu: t0 + 8000 })
+
+  // Later CPU-only sample keeps existing _probeFieldTs without advancing probe timestamps
+  const afterCpu2 = mergeServerMetrics(afterPing, { cpu: 70 }, t0 + 20000)
+  assert.deepEqual(afterCpu2._probeFieldTs, { ping_ct: t0 + 8000, loss_cu: t0 + 8000 })
+
+  // Batch merger records each probe field's OWN sample timestamp (not batch maxAcceptedTs)
+  const merger = createIncrementalMetricsMerger()
+  merger.seed('n1', { id: 'n1', cpu: 10, last_updated: t0 })
+  merger.bufferSamples('n1', [
+    { ts: t0 + 1000, data: { ping_ct: false } },
+    { ts: t0 + 9000, data: { cpu: 88 } }
+  ])
+  const flushed = merger.flushKey('n1', { id: 'n1', cpu: 10, last_updated: t0 })
+  assert.equal(flushed.server.cpu, 88)
+  assert.equal(flushed.server.ping_ct, false)
+  assert.equal(flushed.server._probeFieldTs.ping_ct, t0 + 1000, 'uses probe field actual sample ts, not batch maxAcceptedTs')
+})
+
+test('formatRelativeAgo renders relative offline durations in Chinese and English', () => {
+  const now = 1770000600000
+  assert.equal(formatRelativeAgo(now - 20_000, now, 'zh'), '刚刚')
+  assert.equal(formatRelativeAgo(now - 20_000, now, 'en'), 'just now')
+  assert.equal(formatRelativeAgo(now - 18 * 60_000, now, 'zh'), '18 分钟前')
+  assert.equal(formatRelativeAgo(now - 18 * 60_000, now, 'en'), '18m ago')
+  assert.equal(formatRelativeAgo(now - 2 * 3600_000, now, 'zh'), '2 小时前')
+  assert.equal(formatRelativeAgo(now - 2 * 3600_000, now, 'en'), '2h ago')
+  assert.equal(formatRelativeAgo(now - 3 * 86400_000, now, 'zh'), '3 天前')
+  assert.equal(formatRelativeAgo(now - 3 * 86400_000, now, 'en'), '3d ago')
 })

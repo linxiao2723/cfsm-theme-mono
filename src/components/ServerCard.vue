@@ -2,7 +2,11 @@
   <article
     ref="cardEl"
     class="card"
-    :class="{ 'is-offline': !online && reported, 'is-compact': compact }"
+    :class="{
+      'is-offline': !online && reported,
+      'is-compact': compact,
+      'has-three-net': showThreeNet && threeNetItems.length > 0
+    }"
     tabindex="0"
     @click="$emit('select', displayServer)"
     @keydown.enter.prevent="$emit('select', displayServer)"
@@ -25,7 +29,7 @@
         <span v-if="countryCode" class="pill region-pill">{{ countryCode.toUpperCase() }}</span>
         <span v-if="String(displayServer.is_hidden) === '1'" class="pill region-pill">{{ lang === 'zh' ? '隐藏' : 'Hidden' }}</span>
       </div>
-      <span class="pill status-pill tnum">
+      <span class="pill status-pill tnum" :title="statusTitle">
         <span class="status-dot" :class="online ? 'online' : 'offline'"></span>
         <span>{{ online ? uptimeText : (reported ? (lang === 'zh' ? '离线' : 'Offline') : (lang === 'zh' ? '待上报' : 'Pending')) }}</span>
       </span>
@@ -89,10 +93,39 @@
           />
         </div>
 
-        <!-- Optional Three-Net Mini Strip (Strictly from servers[].ping / servers[].loss, NO history fetch!) -->
+        <!-- Optional Three-Net Mini Strip: sparkline strictly reads /api/servers ping window; current reading fuses live WS scalars -->
         <div v-if="showThreeNet && threeNetItems.length > 0" class="ping-strip tnum">
           <div v-for="item in threeNetItems" :key="item.key" class="ping-item">
-            <span class="ping-name">{{ item.label }}</span>
+            <span class="ping-name">
+              <span class="ping-label-text">{{ item.label }}</span>
+              <svg
+                v-if="item.spark"
+                class="ping-spark"
+                viewBox="0 0 48 12"
+                width="48"
+                height="12"
+                aria-hidden="true"
+              >
+                <polyline
+                  v-for="(pts, pIdx) in item.spark.segments"
+                  :key="pIdx"
+                  :points="pts"
+                  fill="none"
+                  stroke="var(--chart-2)"
+                  stroke-width="1.2"
+                  stroke-linejoin="round"
+                  stroke-linecap="round"
+                />
+                <circle
+                  v-for="(tx, tIdx) in item.spark.timeouts"
+                  :key="`t-${tIdx}`"
+                  :cx="tx"
+                  cy="10.5"
+                  r="1.3"
+                  fill="var(--down)"
+                />
+              </svg>
+            </span>
             <span class="ping-val" :class="{ timeout: item.ping?.state === 'timeout' }">
               {{ item.ping ? item.ping.text : '-' }}
             </span>
@@ -126,13 +159,16 @@ import {
   formatBytes,
   formatExpiry,
   formatMB,
+  formatRelativeAgo,
   formatSpeed,
   formatUptime,
   getCountryCode,
   getOsIconFile,
+  getServerLastSeenTs,
   getTrafficUsageBytes,
   hasEverReported,
   isServerOnline,
+  normalizeTimestamp,
   parseProbeMetric,
   parseTrafficLimitBytes,
   pct,
@@ -155,15 +191,35 @@ defineEmits(['select'])
 const cardEl = ref(null)
 const isVisible = ref(true)
 const frozenServer = ref(props.server)
+const frozenNow = ref(props.now || Date.now())
 const flagBroken = ref(false)
 const osBroken = ref(false)
 let observer = null
+
+function hasOwn(obj, key) {
+  return obj !== null && obj !== undefined && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key)
+}
+
+function getLatestWindowTs(arr) {
+  if (!Array.isArray(arr) || arr.length === 0) return 0
+  return normalizeTimestamp(arr[arr.length - 1]?.ts)
+}
 
 watch(
   () => props.server,
   (val) => {
     if (isVisible.value) {
       frozenServer.value = val
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => props.now,
+  (val) => {
+    if (isVisible.value && val) {
+      frozenNow.value = val
     }
   },
   { immediate: true }
@@ -177,6 +233,7 @@ onMounted(() => {
         isVisible.value = Boolean(entry && entry.isIntersecting)
         if (isVisible.value) {
           frozenServer.value = props.server
+          frozenNow.value = props.now || Date.now()
         }
       },
       { rootMargin: '50% 0px' }
@@ -193,7 +250,8 @@ onBeforeUnmount(() => {
 })
 
 const displayServer = computed(() => frozenServer.value || props.server)
-const online = computed(() => isServerOnline(displayServer.value, props.now || Date.now()))
+const effectiveNow = computed(() => frozenNow.value || props.now || Date.now())
+const online = computed(() => isServerOnline(displayServer.value, effectiveNow.value))
 const reported = computed(() => hasEverReported(displayServer.value))
 const countryCode = computed(() => getCountryCode(displayServer.value))
 const osIcon = computed(() => getOsIconFile(displayServer.value.os))
@@ -217,9 +275,19 @@ const osSummary = computed(() => {
 })
 
 const uptimeText = computed(() => {
-  void props.now
+  void effectiveNow.value
   return formatUptime(displayServer.value.boot_time, props.lang)
 })
+
+const statusTitle = computed(() => {
+  if (online.value) return uptimeText.value
+  if (!reported.value) return props.lang === 'zh' ? '等待节点首次上报' : 'Waiting for first report'
+  const lastTs = getServerLastSeenTs(displayServer.value)
+  const rel = formatRelativeAgo(lastTs, effectiveNow.value, props.lang)
+  if (!rel) return props.lang === 'zh' ? '离线' : 'Offline'
+  return props.lang === 'zh' ? `离线 · 最后上报 ${rel}` : `Offline · Last seen ${rel}`
+})
+
 const expiryText = computed(() => {
   if (props.sysConfig?.show_expire === false || props.sysConfig?.show_expire === 'false') return ''
   return formatExpiry(
@@ -276,14 +344,58 @@ const trafficMetric = computed(() => {
   return swapFallback
 })
 
-function hasOwn(obj, key) {
-  return obj !== null && obj !== undefined && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key)
+function buildMiniSpark(pingArr, key) {
+  if (!Array.isArray(pingArr) || pingArr.length < 2) return null
+  const values = []
+  let maxVal = 0
+  let numCount = 0
+  let timeoutCount = 0
+
+  for (let i = 0; i < pingArr.length; i++) {
+    const pt = pingArr[i]
+    const raw = hasOwn(pt, key) ? pt[key] : undefined
+    if (raw === null) {
+      values.push(null)
+      timeoutCount++
+    } else if (raw !== false && raw !== 'false' && raw !== '' && raw !== undefined) {
+      const n = Number(raw)
+      if (Number.isFinite(n)) {
+        values.push(n)
+        if (n > maxVal) maxVal = n
+        numCount++
+      }
+    }
+  }
+  if (numCount < 2 && timeoutCount === 0) return null
+  if (values.length < 2) return null
+
+  const w = 46
+  const h = 9
+  const safeMax = Math.max(maxVal, 1)
+  const segments = []
+  const timeouts = []
+  let current = []
+
+  for (let i = 0; i < values.length; i++) {
+    const x = 1 + (i / (values.length - 1)) * w
+    const v = values[i]
+    if (v === null) {
+      if (current.length >= 2) segments.push(current.join(' '))
+      current = []
+      timeouts.push(Number(x.toFixed(1)))
+    } else {
+      const y = 1 + (1 - Math.max(0, Math.min(1, v / safeMax))) * h
+      current.push(`${x.toFixed(1)},${y.toFixed(1)}`)
+    }
+  }
+  if (current.length >= 2) segments.push(current.join(' '))
+  if (segments.length === 0 && timeouts.length === 0) return null
+  return { segments, timeouts }
 }
 
 const showThreeNet = computed(() => {
   if (!props.showThreeNetOnCard) return false
-  const enabled = props.sysConfig?.show_three_net_details
-  if (enabled !== true && enabled !== 'true') return false
+  if (props.sysConfig?.show_three_net_details !== true) return false
   const s = displayServer.value
   return (Array.isArray(s.ping) && s.ping.length > 0) || (Array.isArray(s.loss) && s.loss.length > 0)
 })
@@ -291,10 +403,15 @@ const showThreeNet = computed(() => {
 const threeNetItems = computed(() => {
   if (!showThreeNet.value) return []
   const s = displayServer.value
+  // Strictly use /api/servers original ping/loss windows for sparklines (never fabricate points from WS).
   const pingArr = Array.isArray(s.ping) ? s.ping : []
   const lossArr = Array.isArray(s.loss) ? s.loss : []
   const latestPingObj = pingArr.length ? pingArr[pingArr.length - 1] : null
   const latestLossObj = lossArr.length ? lossArr[lossArr.length - 1] : null
+
+  const latestPingTs = getLatestWindowTs(pingArr)
+  const latestLossTs = getLatestWindowTs(lossArr)
+  const probeFieldTs = s._probeFieldTs && typeof s._probeFieldTs === 'object' ? s._probeFieldTs : null
 
   const defs = [
     { key: 'ct', label: props.sysConfig?.custom_ct_name || '电信' },
@@ -305,8 +422,21 @@ const threeNetItems = computed(() => {
 
   const items = []
   for (const d of defs) {
-    const rawPing = hasOwn(latestPingObj, d.key) ? latestPingObj[d.key] : undefined
-    const rawLoss = hasOwn(latestLossObj, d.key) ? latestLossObj[d.key] : undefined
+    const wsPingKey = `ping_${d.key}`
+    const wsLossKey = `loss_${d.key}`
+    const wsPingTs = normalizeTimestamp(probeFieldTs?.[wsPingKey])
+    const wsLossTs = normalizeTimestamp(probeFieldTs?.[wsLossKey])
+
+    // Only fuse a live WS probe scalar when that exact field arrived in WS
+    // with a timestamp strictly newer than the REST window tail (pure CPU
+    // WS frames never promote a stale REST ping_*: false over newer window data).
+    const rawPing = (wsPingTs > 0 && wsPingTs > latestPingTs && hasOwn(s, wsPingKey) && s[wsPingKey] !== undefined)
+      ? s[wsPingKey]
+      : (hasOwn(latestPingObj, d.key) ? latestPingObj[d.key] : undefined)
+    const rawLoss = (wsLossTs > 0 && wsLossTs > latestLossTs && hasOwn(s, wsLossKey) && s[wsLossKey] !== undefined)
+      ? s[wsLossKey]
+      : (hasOwn(latestLossObj, d.key) ? latestLossObj[d.key] : undefined)
+
     const ping = parseProbeMetric(rawPing, 'ms', props.lang)
     const loss = parseProbeMetric(rawLoss, '%', props.lang)
     if (ping !== null || loss !== null) {
@@ -314,7 +444,8 @@ const threeNetItems = computed(() => {
         key: d.key,
         label: d.label,
         ping,
-        loss
+        loss,
+        spark: ping !== null ? buildMiniSpark(pingArr, d.key) : null
       })
     }
   }
@@ -358,6 +489,8 @@ const threeNetItems = computed(() => {
 }
 .status-pill {
   flex-shrink: 0;
+  min-width: 72px;
+  justify-content: center;
   background: var(--surface-subtle);
 }
 .card-sub-row {
@@ -424,10 +557,27 @@ const threeNetItems = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 1px;
+  min-width: 0;
 }
 .ping-name {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
   color: var(--muted-foreground);
   font-size: 10px;
+  min-height: 14px;
+}
+.ping-label-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ping-spark {
+  width: 48px;
+  height: 12px;
+  flex-shrink: 0;
+  display: block;
 }
 .ping-val {
   font-weight: 600;

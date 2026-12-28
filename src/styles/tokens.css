@@ -98,6 +98,12 @@ body.has-custom-bg {
   background-attachment: fixed;
 }
 
+@media (hover: none), (max-width: 768px) {
+  body.has-custom-bg {
+    background-attachment: scroll;
+  }
+}
+
 body.has-custom-bg .card,
 body.has-custom-bg .summary-card,
 body.has-custom-bg .panel,
@@ -397,9 +403,22 @@ input:focus-visible,
 
 .filter-pills {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.filter-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.segments.is-overflowing {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 18px), transparent 100%);
 }
 
 .range-scroll {
@@ -481,6 +500,15 @@ input:focus-visible,
 .cards-grid.is-compact .card {
   padding: 11px 12px;
   gap: 8px;
+  contain-intrinsic-size: auto 192px;
+}
+
+.card.has-three-net {
+  contain-intrinsic-size: auto 296px;
+}
+
+.cards-grid.is-compact .card.has-three-net {
+  contain-intrinsic-size: auto 238px;
 }
 
 @media (max-width: 1280px) {
@@ -560,7 +588,6 @@ input:focus-visible,
   border-radius: 999px;
   background: var(--foreground);
   transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
-  will-change: transform;
 }
 
 .card-divider {
@@ -801,6 +828,62 @@ input:focus-visible,
   .modal-box {
     padding: 16px;
   }
+
+  .summary-grid {
+    gap: 8px;
+    margin: 12px 0;
+  }
+
+  .summary-card {
+    padding: 10px 12px;
+    min-height: 88px;
+  }
+
+  .summary-card .sparkline-wrap {
+    height: 32px;
+  }
+}
+
+@media (max-width: 440px) {
+  .header-actions a.header-btn {
+    width: 32px;
+    padding: 0;
+  }
+
+  .header-actions a.header-btn span,
+  .brand-group:has(.ws-pill) .brand-btn .status-dot {
+    display: none;
+  }
+
+  .header-actions {
+    gap: 4px;
+  }
+}
+
+@media (min-width: 350px) and (max-width: 560px) {
+  .summary-grid[aria-label="Cluster Summary"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .summary-label {
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .summary-label .live-speed-pair {
+    align-items: flex-start;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 2px 6px;
+  }
+
+  .summary-label .summary-badge {
+    white-space: nowrap;
+  }
+
+  .summary-card .sparkline-wrap {
+    height: 22px;
+  }
 }
 
 /* ============================================================================
@@ -836,9 +919,9 @@ html.liquid-glass {
   );
   --glass-custom-surface: linear-gradient(
     148deg,
-    oklch(1 0 0 / 80%) 0%,
-    oklch(0.985 0 0 / 64%) 52%,
-    oklch(0.995 0 0 / 74%) 100%
+    oklch(1 0 0 / 88%) 0%,
+    oklch(0.985 0 0 / 76%) 52%,
+    oklch(0.995 0 0 / 84%) 100%
   );
   --glass-well-bg: oklch(0 0 0 / 3.4%);
   --glass-well-border: oklch(1 0 0 / 58%);
@@ -946,9 +1029,9 @@ html.liquid-glass.dark {
   );
   --glass-custom-surface: linear-gradient(
     148deg,
-    oklch(0.26 0 0 / 66%) 0%,
-    oklch(0.17 0 0 / 52%) 52%,
-    oklch(0.22 0 0 / 60%) 100%
+    oklch(0.24 0 0 / 82%) 0%,
+    oklch(0.16 0 0 / 72%) 52%,
+    oklch(0.21 0 0 / 78%) 100%
   );
   --glass-well-bg: oklch(1 0 0 / 4.2%);
   --glass-well-border: oklch(1 0 0 / 10%);
@@ -1201,6 +1284,13 @@ html.liquid-glass .summary-badge {
   box-shadow: inset 0 1px 0 var(--glass-pill-highlight);
   backdrop-filter: blur(10px) saturate(140%);
   -webkit-backdrop-filter: blur(10px) saturate(140%);
+}
+
+/* Eliminate redundant nested backdrop-filter inside glass containers */
+html.liquid-glass :is(.card, .summary-card, .panel, .table-wrap, .header-inner)
+  :is(.pill, .ws-pill, .status-pill, .tag-pill, .agent-update-pill, .summary-badge) {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 html.liquid-glass .filter-pill {
@@ -1477,8 +1567,12 @@ html.liquid-glass .status-msg {
   }
 }
 
-/* Respect reduced-transparency: solid surfaces, no backdrop sampling. */
-@media (prefers-reduced-transparency: reduce) {
+/* Respect reduced-transparency & forced-colors across both standard and enhanced modes */
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  html.liquid-glass .liquid-ambient {
+    display: none;
+  }
+
   html.liquid-glass .summary-card,
   html.liquid-glass .card,
   html.liquid-glass .panel,
@@ -1486,6 +1580,7 @@ html.liquid-glass .status-msg {
   html.liquid-glass .table-wrap,
   html.liquid-glass .modal-box,
   html.liquid-glass .sticky-header,
+  html.liquid-glass .chart-tooltip,
   html.liquid-glass .btn,
   html.liquid-glass .pill,
   html.liquid-glass .filter-pill,
