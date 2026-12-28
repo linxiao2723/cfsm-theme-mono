@@ -37,14 +37,19 @@ let animation
 let positioned = false
 
 // Animate only the transform, keeping the lens raster at its final size.
+function syncOverflow() {
+  const host = track.value
+  if (host) overflow.value = host.scrollWidth > host.clientWidth + 1
+}
+
 function place(animated = false) {
   const host = track.value
+  syncOverflow()
   const glass = lens.value
   if (!host || !glass || dragging.value) return
   const target = host.querySelector('button.active')
   glass.hidden = !target
   if (!target) return
-  overflow.value = host.scrollWidth > host.clientWidth + 1
   const left = target.offsetLeft
   const width = target.offsetWidth
   const before = glass.getBoundingClientRect()
@@ -73,7 +78,7 @@ function place(animated = false) {
 function observe() {
   observer?.disconnect()
   positioned = false
-  if (!lens.value) return
+  if (!track.value) return
   observer?.observe(track.value)
   for (const button of buttons()) observer?.observe(button)
   place()

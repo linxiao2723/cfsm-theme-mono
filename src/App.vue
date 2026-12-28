@@ -1,5 +1,5 @@
 <template>
-  <div class="app-shell" @pointermove.passive="handleGlassPointerMove">
+  <div class="app-shell" @pointermove.passive="handleGlassPointerMove" @pointerleave="clearActiveCardGlint">
     <div v-if="activeGlass !== 'off'" class="liquid-ambient" aria-hidden="true">
       <template v-if="activeGlass === 'standard'">
         <span class="liquid-orb liquid-orb-a"></span>
@@ -9,7 +9,7 @@
       </template>
     </div>
     <header class="sticky-header">
-      <div v-lens class="container header-inner">
+      <div v-lens.light class="container header-inner">
         <div class="brand-group">
           <button class="brand-btn" @click="$router.push('/')">
             <span class="status-dot online"></span>
@@ -101,9 +101,9 @@
           href="https://github.com/huilang-me/CF-Server-Monitor/"
           target="_blank"
           rel="noopener noreferrer"
-          :title="sysConfig.version ? `CF-Server-Monitor ${sysConfig.version}` : 'CF-Server-Monitor'"
+          :title="sysConfig.version ? `CF Server Monitor ${sysConfig.version}` : 'CF Server Monitor'"
         >
-          Powered by CF-Server-Monitor
+          Powered by CF Server Monitor
         </a>
         <a
           v-if="hasWorkersUpdate"
@@ -125,7 +125,8 @@
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import TurnstileModal from './components/TurnstileModal.vue'
 
 // Settings are only opened on demand, so keep the modal out of the
@@ -145,6 +146,7 @@ import {
   wsLiveState
 } from './composables/useTheme.js'
 
+const route = useRoute()
 const settingsOpen = ref(false)
 const configError = ref('')
 
@@ -153,21 +155,57 @@ function preloadSettings() {
 }
 let pointerRafId = 0
 let pendingPointer = null
+let activeCard = null
+let activeCardRect = null
 let reducedMotionMq = null
+
+function clearCardGlintStyle(card) {
+  if (!card) return
+  card.style.removeProperty('--glass-mx')
+  card.style.removeProperty('--glass-my')
+}
+
+watch(() => route.fullPath, () => clearActiveCardGlint())
+
+function clearActiveCardGlint() {
+  pendingPointer = null
+  if (pointerRafId) {
+    cancelAnimationFrame(pointerRafId)
+    pointerRafId = 0
+  }
+  clearCardGlintStyle(activeCard)
+  activeCard = null
+  activeCardRect = null
+}
+
+function invalidateActiveCardRect() {
+  activeCardRect = null
+}
 
 function handleGlassPointerMove(e) {
   if (activeGlass.value === 'off' || e.pointerType === 'touch') return
   if (reducedMotionMq?.matches) return
   const card = e.target?.closest?.('.card, .summary-card')
-  if (!card) return
+  if (!card) {
+    if (activeCard) clearActiveCardGlint()
+    return
+  }
+  if (card !== activeCard) {
+    clearCardGlintStyle(activeCard)
+    activeCard = card
+    activeCardRect = null
+  }
   pendingPointer = { card, x: e.clientX, y: e.clientY }
   if (pointerRafId) return
   pointerRafId = requestAnimationFrame(() => {
     pointerRafId = 0
     const next = pendingPointer
     pendingPointer = null
-    if (!next || !next.card.isConnected) return
-    const rect = next.card.getBoundingClientRect()
+    if (!next || !next.card.isConnected || next.card !== activeCard) return
+    if (!activeCardRect) {
+      activeCardRect = next.card.getBoundingClientRect()
+    }
+    const rect = activeCardRect
     if (rect.width <= 0 || rect.height <= 0) return
     const mx = Math.max(0, Math.min(100, ((next.x - rect.left) / rect.width) * 100))
     const my = Math.max(0, Math.min(100, ((next.y - rect.top) / rect.height) * 100))
@@ -243,19 +281,23 @@ async function loadSiteConfig() {
 }
 
 onMounted(() => {
-  if (typeof window !== 'undefined' && window.matchMedia) {
-    reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)')
+  if (typeof window !== 'undefined') {
+    if (window.matchMedia) {
+      reducedMotionMq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    }
+    window.addEventListener('scroll', invalidateActiveCardRect, { passive: true })
+    window.addEventListener('resize', invalidateActiveCardRect, { passive: true })
   }
   syncCustomBackgroundClass()
   loadSiteConfig()
 })
 
 onBeforeUnmount(() => {
-  if (pointerRafId) {
-    cancelAnimationFrame(pointerRafId)
-    pointerRafId = 0
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('scroll', invalidateActiveCardRect)
+    window.removeEventListener('resize', invalidateActiveCardRect)
   }
-  pendingPointer = null
+  clearActiveCardGlint()
 })
 </script>
 

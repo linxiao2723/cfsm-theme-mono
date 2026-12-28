@@ -10,18 +10,22 @@
           v-for="(s, idx) in series"
           :key="s.key"
           class="legend-item"
-          :class="{ 'is-hidden': isSeriesHidden(s.key) }"
+          :class="{ 'is-hidden': isSeriesHidden(s.key), 'is-focused': focusedKey === s.key }"
           role="button"
           tabindex="0"
           :aria-pressed="!isSeriesHidden(s.key)"
           :title="lang === 'zh' ? '点击显示或隐藏该曲线' : 'Click to toggle series'"
           @click="toggleSeries(s.key)"
+          @mouseenter="setFocus(s.key)"
+          @mouseleave="clearFocus(s.key)"
+          @focus="setFocus(s.key)"
+          @blur="clearFocus(s.key)"
           @keydown.enter.prevent="toggleSeries(s.key)"
           @keydown.space.prevent="toggleSeries(s.key)"
         >
           <span class="legend-line" :style="legendStyle(idx)"></span>
           <span>{{ s.label }}</span>
-          <strong v-if="s.latestText">{{ s.latestText }}</strong>
+          <strong v-if="latestLabel(s)">{{ latestLabel(s) }}</strong>
         </span>
       </div>
     </div>
@@ -51,12 +55,12 @@
           role="img"
           :aria-label="title"
           @mousemove="onPointerMove"
-          @mouseleave="clearHover"
+          @mouseleave="onPointerLeave"
           @blur="clearHover"
           @keydown="onStageKeydown"
-          @touchstart.passive="onTouchMove"
+          @touchstart.passive="onTouchStart"
           @touchmove.passive="onTouchMove"
-          @touchend="clearHover"
+          @touchend="onTouchEnd"
         >
           <svg :viewBox="`0 0 ${stageW} ${H}`" preserveAspectRatio="none" class="chart-svg">
             <defs>
@@ -119,16 +123,21 @@
               opacity="0.7"
             />
 
-            <!-- Series polylines (splits on null so timeout gaps are visible, never drawn as 0) -->
-            <g v-for="entry in visibleSeriesEntries" :key="entry.s.key">
+            <!-- Precomputed series polylines (0 coordinate recalculation during hover) -->
+            <g
+              v-for="entry in polylinesBySeries"
+              :key="entry.key"
+              class="series-group"
+              :style="{ opacity: seriesOpacity(entry.key) }"
+            >
               <polyline
-                v-for="(seg, sIdx) in buildSegments(entry.s.values)"
+                v-for="(seg, sIdx) in entry.segments"
                 :key="sIdx"
                 :points="seg"
                 fill="none"
-                :stroke="COLORS[entry.idx % COLORS.length]"
-                stroke-width="1.8"
-                :stroke-dasharray="DASHES[entry.idx % DASHES.length]"
+                :stroke="entry.stroke"
+                :stroke-width="seriesStrokeWidth(entry.key, entry.strokeWidth)"
+                :stroke-dasharray="entry.dash"
                 stroke-linejoin="round"
                 stroke-linecap="round"
               />
@@ -205,13 +214,22 @@ const PAD_R = 6
 const PAD_T = 12
 const PAD_B = 14
 
-const COLORS = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)']
-const DASHES = ['none', '5 3', '2 2', '8 3 2 3', '1 2']
+// 8 distinct monochrome channel styles (coprime/non-repeating dash + stroke + width)
+const COLORS = [
+  'var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)',
+  'var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)'
+]
+const DASHES = [
+  'none', '6 3', '2 2', '8 3 2 3', '12 3',
+  '4 2 1.5 2', '10 2 2 2 2 2', '1.5 3'
+]
+const WIDTHS = [1.9, 1.8, 1.8, 1.8, 1.6, 1.7, 1.7, 2.0]
 
 const props = defineProps({
   title: { type: String, required: true },
   timestamps: { type: Array, default: () => [] },
-  series: { type: Array, default: () => [] }, // [{ key, label, values: (number|null|undefined)[], latestText }]
+  series: { type: Array, default: () => [] }, // [{ key, label, values: (number|null|undefined)[], latestText? }]
+  latestMap: { type: Object, default: null }, // Optional decoupled live readings keyed by series.key
   unit: { type: String, default: '%' },
   unitMode: { type: String, default: 'auto' }, // 'auto' | 'percent' | 'bytesSpeed' | 'ms' | 'iops' | 'number'
   fixedMax: { type: Number, default: null },
@@ -229,6 +247,9 @@ const tooltipWidth = ref(180)
 const stageW = ref(600)
 const hoverIdx = ref(null)
 const hiddenKeys = ref(new Set())
+const focusedKey = ref(null)
+let touchPinned = false
+let touchState = null
 
 const MAX_DATE_MS = 8.64e15
 
@@ -283,8 +304,21 @@ watch(
   { flush: 'post' }
 )
 
+function onDocumentPointerDown(e) {
+  if (!touchPinned) return
+  if (plotWrap.value && plotWrap.value.contains(e.target)) return
+  clearHover()
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('pointerdown', onDocumentPointerDown, { passive: true })
+}
+
 onBeforeUnmount(() => {
   teardownResizeWatchers()
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('pointerdown', onDocumentPointerDown)
+  }
 })
 
 watch(
@@ -294,6 +328,9 @@ watch(
     const next = new Set([...hiddenKeys.value].filter((k) => valid.has(k)))
     if (next.size >= props.series.length) next.clear()
     hiddenKeys.value = next
+    if (focusedKey.value && (!valid.has(focusedKey.value) || next.has(focusedKey.value))) {
+      focusedKey.value = null
+    }
   }
 )
 
@@ -313,11 +350,40 @@ function toggleSeries(key) {
     }
   }
   hiddenKeys.value = next
+  if (focusedKey.value && next.has(focusedKey.value)) {
+    focusedKey.value = null
+  }
+}
+
+function latestLabel(s) {
+  if (props.latestMap && Object.prototype.hasOwnProperty.call(props.latestMap, s.key)) {
+    return props.latestMap[s.key] || ''
+  }
+  return s.latestText || ''
+}
+
+function setFocus(key) {
+  if (!isSeriesHidden(key)) focusedKey.value = key
+}
+
+function clearFocus(key) {
+  if (focusedKey.value === key) focusedKey.value = null
+}
+
+function seriesOpacity(key) {
+  if (!focusedKey.value) return 1
+  return focusedKey.value === key ? 1 : 0.22
+}
+
+function seriesStrokeWidth(key, baseWidth) {
+  return focusedKey.value === key ? Number((baseWidth + 0.8).toFixed(1)) : baseWidth
 }
 
 function legendStyle(idx) {
+  const dash = DASHES[idx % DASHES.length]
+  const style = dash === 'none' ? 'solid' : (dash.startsWith('2 ') || dash.startsWith('1.5 ') ? 'dotted' : 'dashed')
   return {
-    borderTop: `2px ${idx === 0 ? 'solid' : 'dashed'} ${COLORS[idx % COLORS.length]}`
+    borderTop: `2px ${style} ${COLORS[idx % COLORS.length]}`
   }
 }
 
@@ -487,6 +553,17 @@ function buildSegments(values) {
   )
 }
 
+const polylinesBySeries = computed(() => {
+  return visibleSeriesEntries.value.map(({ s, idx }) => ({
+    key: s.key,
+    idx,
+    stroke: COLORS[idx % COLORS.length],
+    dash: DASHES[idx % DASHES.length],
+    strokeWidth: WIDTHS[idx % WIDTHS.length],
+    segments: buildSegments(s.values)
+  }))
+})
+
 const primaryAreaPaths = computed(() => {
   if (!props.areaFill || visibleSeriesEntries.value.length === 0) return []
   const primary = visibleSeriesEntries.value[0].s
@@ -538,12 +615,46 @@ function updateHoverFromClientX(clientX) {
 }
 
 function onPointerMove(e) {
+  touchPinned = false
   updateHoverFromClientX(e.clientX)
 }
 
+function onPointerLeave() {
+  if (!touchPinned) clearHover()
+}
+
+function onTouchStart(e) {
+  if (!e.touches || e.touches.length !== 1) return
+  const t = e.touches[0]
+  touchState = { x: t.clientX, y: t.clientY, mode: null, hadHover: hoverIdx.value !== null }
+}
+
 function onTouchMove(e) {
-  if (e.touches && e.touches.length > 0) {
-    updateHoverFromClientX(e.touches[0].clientX)
+  if (!touchState || !e.touches || e.touches.length !== 1) return
+  const t = e.touches[0]
+  const dx = Math.abs(t.clientX - touchState.x)
+  const dy = Math.abs(t.clientY - touchState.y)
+  if (!touchState.mode) {
+    if (dx < 4 && dy < 4) return
+    touchState.mode = dx > dy ? 'horizontal' : 'vertical'
+  }
+  if (touchState.mode === 'horizontal') {
+    touchPinned = true
+    updateHoverFromClientX(t.clientX)
+  }
+}
+
+function onTouchEnd() {
+  if (!touchState) return
+  const state = touchState
+  touchState = null
+  if (!state.mode) {
+    if (touchPinned && state.hadHover) {
+      clearHover()
+    } else {
+      touchPinned = true
+      updateHoverFromClientX(state.x)
+    }
   }
 }
 
@@ -569,6 +680,7 @@ function onStageKeydown(e) {
 }
 
 function clearHover() {
+  touchPinned = false
   hoverIdx.value = null
 }
 
@@ -814,6 +926,13 @@ const seriesStats = computed(() => {
 .legend-item.is-hidden {
   opacity: 0.42;
   text-decoration: line-through;
+}
+.legend-item.is-focused {
+  background: var(--surface-subtle);
+  color: var(--foreground);
+}
+.series-group {
+  transition: opacity 0.14s ease;
 }
 .legend-item strong {
   color: var(--foreground);

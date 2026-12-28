@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { getPrimaryApiBase, isSecureCredentialUrl, isTrustedApiBase, normalizeApiBase } from './config.js'
+import { getPrimaryApiBase, isCrossOrigin, isSecureCredentialUrl, isTrustedApiBase, normalizeApiBase } from './config.js'
 
 const JWT_KEY = 'jwt_token'
 const TURNSTILE_VERIFIED_KEY = 'cfsm_turnstile_verified'
@@ -13,14 +13,68 @@ export const authState = reactive({
 
 export const siteConfigsByBase = new Map()
 
+const siteConfigListeners = new Set()
+const authInvalidationListeners = new Set()
+const baseAccessRevokedListeners = new Set()
+const turnstileVerifiedMemory = new Map()
+const turnstileMemoryOnlyKeys = new Set()
 const inFlightVerifications = new Map()
 const verificationRevisions = new Map()
 let verificationQueue = Promise.resolve()
 let activeChallenge = null
 let redirectingToAdmin = false
+let authGeneration = 0
+
+export function getAuthGeneration() {
+  return authGeneration
+}
+
+export function onAuthInvalidated(listener) {
+  if (typeof listener !== 'function') return () => {}
+  authInvalidationListeners.add(listener)
+  return () => authInvalidationListeners.delete(listener)
+}
+
+export function bumpAuthGeneration(reason = '') {
+  authGeneration += 1
+  for (const listener of authInvalidationListeners) {
+    try { listener({ generation: authGeneration, reason }) } catch {}
+  }
+  return authGeneration
+}
+
+export function onBaseAccessRevoked(listener) {
+  if (typeof listener !== 'function') return () => {}
+  baseAccessRevokedListeners.add(listener)
+  return () => baseAccessRevokedListeners.delete(listener)
+}
+
+export function notifyBaseAccessRevoked(apiBase, reason = '') {
+  const base = getApiBaseKey(apiBase)
+  if (!base) return
+  for (const listener of baseAccessRevokedListeners) {
+    try { listener(base, reason) } catch {}
+  }
+}
+
+export function onSiteConfigUpdated(listener) {
+  if (typeof listener !== 'function') return () => {}
+  siteConfigListeners.add(listener)
+  return () => siteConfigListeners.delete(listener)
+}
+
+export function notifySiteConfigUpdated(apiBase, config) {
+  const base = getApiBaseKey(apiBase)
+  if (!base || !config || typeof config !== 'object' || Array.isArray(config)) return
+  for (const listener of siteConfigListeners) {
+    try {
+      listener(base, config)
+    } catch {}
+  }
+}
 
 export function isTurnstileEnabled(config) {
-  return config?.turnstile_enabled === true || config?.turnstile_enabled === 'true'
+  return config?.turnstile_enabled === true
 }
 
 export function getApiBaseKey(apiBase) {
@@ -36,6 +90,14 @@ function verifiedStorageKey(apiBase) {
     : `${TURNSTILE_VERIFIED_KEY}::${base}`
 }
 
+export function shouldSendJwt(apiBase, siteConfig = null) {
+  const base = getApiBaseKey(apiBase)
+  if (!base || !isTrustedApiBase(base) || !isSecureCredentialUrl(base)) return false
+  if (base === getPrimaryApiBase() || !isCrossOrigin(base)) return true
+  const cfg = siteConfig || siteConfigsByBase.get(base)
+  return cfg?.is_public === false || cfg?.is_public === 'false'
+}
+
 export function getJwtToken() {
   try {
     return localStorage.getItem(JWT_KEY) || ''
@@ -48,22 +110,55 @@ export function clearJwtToken() {
   try {
     localStorage.removeItem(JWT_KEY)
   } catch {}
+  bumpAuthGeneration('jwt-cleared')
 }
 
 export function getTurnstileVerified(apiBase) {
+  const key = verifiedStorageKey(apiBase)
   try {
-    return localStorage.getItem(verifiedStorageKey(apiBase)) || ''
-  } catch {
+    const stored = localStorage.getItem(key)
+    if (stored) {
+      turnstileVerifiedMemory.set(key, stored)
+      turnstileMemoryOnlyKeys.delete(key)
+      return stored
+    }
+    if (turnstileMemoryOnlyKeys.has(key)) {
+      return turnstileVerifiedMemory.get(key) || ''
+    }
+    turnstileVerifiedMemory.delete(key)
     return ''
+  } catch {
+    return turnstileVerifiedMemory.get(key) || ''
   }
 }
 
 export function setTurnstileVerified(val, apiBase) {
+  const key = verifiedStorageKey(apiBase)
+  if (!val) {
+    turnstileVerifiedMemory.delete(key)
+    turnstileMemoryOnlyKeys.delete(key)
+    try {
+      localStorage.removeItem(key)
+    } catch {}
+    return
+  }
+  const str = String(val)
+  turnstileVerifiedMemory.set(key, str)
   try {
-    const key = verifiedStorageKey(apiBase)
-    if (val) localStorage.setItem(key, val)
-    else localStorage.removeItem(key)
-  } catch {}
+    localStorage.setItem(key, str)
+    if (localStorage.getItem(key) === str) {
+      turnstileMemoryOnlyKeys.delete(key)
+    } else {
+      turnstileMemoryOnlyKeys.add(key)
+    }
+  } catch {
+    turnstileMemoryOnlyKeys.add(key)
+  }
+}
+
+export function resetTurnstileMemory() {
+  turnstileVerifiedMemory.clear()
+  turnstileMemoryOnlyKeys.clear()
 }
 
 export function resolveTurnstileToken(token) {
@@ -120,6 +215,11 @@ export async function exchangeTurnstileToken(apiBase, token) {
     }
     setTurnstileVerified(config.turnstile_verified, base)
     verificationRevisions.set(base, (verificationRevisions.get(base) ?? 0) + 1)
+    if (config && typeof config === 'object' && !Array.isArray(config)) {
+      const merged = { ...siteConfigsByBase.get(base), ...config }
+      siteConfigsByBase.set(base, merged)
+      notifySiteConfigUpdated(base, merged)
+    }
     return config
   } finally {
     authState.pendingTurnstileToken = ''
@@ -132,14 +232,21 @@ export function ensureTurnstileVerified(apiBase, siteKey, { discover = false } =
 
   // Each Worker needs its own one-time token, even when the site keys match.
   const verification = verificationQueue.then(async () => {
-    let resolvedSiteKey = siteKey
-    if (discover || !resolvedSiteKey) {
-      const res = await apiFetch(base, '/api/config', { redirectOn401: false, clearJwtOn401: false })
+    const cachedCfg = siteConfigsByBase.get(base)
+    let resolvedSiteKey = siteKey || (isTurnstileEnabled(cachedCfg) ? cachedCfg?.turnstile_site_key : '')
+    if (!resolvedSiteKey && (discover || !cachedCfg)) {
+      const res = await apiFetch(base, '/api/config', {
+        redirectOn401: false,
+        clearJwtOn401: false,
+        sendTurnstileVerified: false
+      })
       const config = res?.data ?? res
       if (discover && !isTurnstileEnabled(config)) return null
-      if (config?.turnstile_enabled !== false && config?.turnstile_enabled !== 'false') {
+      if (isTurnstileEnabled(config)) {
         resolvedSiteKey = config?.turnstile_site_key
       }
+    } else if (discover && cachedCfg && !isTurnstileEnabled(cachedCfg)) {
+      return null
     }
     const token = await requestTurnstileChallenge(resolvedSiteKey)
     return exchangeTurnstileToken(base, token)
@@ -171,6 +278,7 @@ export async function apiFetch(apiBase, path, options = {}) {
     method = 'GET',
     body = null,
     headers: requestHeaders,
+    includeJwt = undefined,
     turnstileEnabled = false,
     discoverTurnstileOn403 = false,
     challengeFirst = false,
@@ -188,8 +296,9 @@ export async function apiFetch(apiBase, path, options = {}) {
   const headers = new Headers(requestHeaders ?? {})
   const trustedBase = isTrustedApiBase(base)
   const sendCredentials = trustedBase && isSecureCredentialUrl(base)
-  const jwt = sendCredentials ? getJwtToken() : ''
-  if (!sendCredentials) headers.delete('Authorization')
+  const allowJwt = sendCredentials && (includeJwt === undefined ? shouldSendJwt(base) : Boolean(includeJwt))
+  const jwt = allowJwt ? getJwtToken() : ''
+  headers.delete('Authorization')
   if (jwt) {
     headers.set('Authorization', `Bearer ${jwt}`)
   }
@@ -204,8 +313,6 @@ export async function apiFetch(apiBase, path, options = {}) {
     ? getTurnstileVerified(base)
     : ''
   if (challengeFirst && verificationBase !== null && !turnstileToken && !sentVerified) {
-    // Caller already knows this base refuses unverified requests (the
-    // speculative boot request got a 403): verify first, then send once.
     const config = await ensureTurnstileVerified(base, turnstileSiteKey, { discover: !turnstileEnabled })
     if (config && sendTurnstileVerified) sentVerified = getTurnstileVerified(base)
   }
@@ -228,24 +335,48 @@ export async function apiFetch(apiBase, path, options = {}) {
   })
 
   if (res.status === 401) {
-    if (jwt && on401Enabled(clearJwtOn401)) clearJwtToken()
-    if (on401Enabled(redirectOn401)) redirectToAdminLogin()
+    const isPrimary = base === getPrimaryApiBase()
+    if (jwt && on401Enabled(clearJwtOn401)) {
+      clearJwtToken()
+    } else if (isPrimary && on401Enabled(redirectOn401)) {
+      bumpAuthGeneration('primary-401')
+    }
+    if (!isPrimary) {
+      // Secondary 401: revoke that secondary's cached/painted data without harming primary login.
+      notifyBaseAccessRevoked(base, 'secondary-401')
+    } else if (on401Enabled(redirectOn401)) {
+      notifyBaseAccessRevoked(base, 'primary-401')
+      redirectToAdminLogin()
+    }
   }
 
   const text = await res.text()
   let data = null
-  try {
-    data = text ? JSON.parse(text) : null
-  } catch {
-    data = text
+  let parseError = null
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch (e) {
+      parseError = e
+      data = text
+    }
   }
 
   if (!res.ok) {
-    const msg = (data && (data.error || data.message)) || `HTTP ${res.status}`
+    const msg = (data && typeof data === 'object' && (data.error || data.message)) || `HTTP ${res.status}`
     const err = new Error(msg)
     err.status = res.status
     err.data = data
-    err.messageKey = data?.message || ''
+    err.messageKey = (data && typeof data === 'object' && data.message) || ''
+
+    if (err.status === 403 && _retried403 && sendCredentials && !turnstileToken) {
+      // Verification retry still failed with 403: drop the rejected credential,
+      // stop retrying automatically, and surface a clear error.
+      if (sentVerified && getTurnstileVerified(base) === sentVerified) {
+        setTurnstileVerified('', base)
+      }
+      throw err
+    }
 
     if (err.status === 403 && verificationBase !== null) {
       const cachedVerified = getTurnstileVerified(base)
@@ -271,12 +402,63 @@ export async function apiFetch(apiBase, path, options = {}) {
     throw err
   }
 
+  if (parseError || data === null || typeof data !== 'object') {
+    const err = new Error('Invalid JSON response from API')
+    err.status = res.status
+    err.code = 'INVALID_JSON'
+    err.data = data
+    throw err
+  }
+
   if (trustedBase && method === 'GET' && path === '/api/config') {
     const config = data?.data ?? data
-    // loadConfigOnce stores the primary config after verification completes.
-    if (base !== getPrimaryApiBase() && config && typeof config === 'object' && !Array.isArray(config)) {
-      siteConfigsByBase.set(base, { ...siteConfigsByBase.get(base), ...config })
+    if (config && typeof config === 'object' && !Array.isArray(config)) {
+      if (sendCredentials && Object.prototype.hasOwnProperty.call(config, 'turnstile_enabled') && !isTurnstileEnabled(config) && getTurnstileVerified(base)) {
+        setTurnstileVerified('', base)
+      }
+      if (base !== getPrimaryApiBase()) {
+        const merged = { ...siteConfigsByBase.get(base), ...config }
+        siteConfigsByBase.set(base, merged)
+        notifySiteConfigUpdated(base, merged)
+      }
     }
   }
   return data
+}
+
+const wsTimedOutBases = new Set()
+const wsHiddenWhileTimedOutBases = new Set()
+
+export function isWsTimedOut(apiBase) {
+  const key = getApiBaseKey(apiBase)
+  return Boolean(key) && wsTimedOutBases.has(key)
+}
+
+export function markWsTimedOut(apiBase) {
+  const key = getApiBaseKey(apiBase)
+  if (key) wsTimedOutBases.add(key)
+}
+
+export function clearWsTimedOut(apiBase) {
+  const key = getApiBaseKey(apiBase)
+  if (!key) return
+  wsTimedOutBases.delete(key)
+  wsHiddenWhileTimedOutBases.delete(key)
+}
+
+export function markWsHiddenWhileTimedOut(apiBase) {
+  const key = getApiBaseKey(apiBase)
+  if (key && wsTimedOutBases.has(key)) {
+    wsHiddenWhileTimedOutBases.add(key)
+  }
+}
+
+export function wasWsHiddenWhileTimedOut(apiBase) {
+  const key = getApiBaseKey(apiBase)
+  return Boolean(key) && wsHiddenWhileTimedOutBases.has(key)
+}
+
+export function resetWsTimeoutState() {
+  wsTimedOutBases.clear()
+  wsHiddenWhileTimedOutBases.clear()
 }

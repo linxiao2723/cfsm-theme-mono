@@ -90,10 +90,14 @@ async function build(t, script, apiBase = '') {
   assert.match(html, /<meta name="apiBase"\s+content="[^"]*"\s*\/?>/)
   assert.ok(html.includes(`content="${apiBase.replaceAll('&', '&amp;')}"`))
   assert.doesNotMatch(html, /__CFSM_/)
-  const scripts = (await readdir(join(dist, 'assets'))).filter((file) => file.endsWith('.js'))
+  assert.ok(Buffer.byteLength(html, 'utf8') < 14000, `index.html must stay lean (~8-12KB), got ${Buffer.byteLength(html, 'utf8')}`)
+  assert.match(html, /<link[^>]+rel="stylesheet"[^>]+href="\.\/assets\/index-[\w-]+\.css"/)
+  const assetFiles = await readdir(join(dist, 'assets'))
+  assert.ok(assetFiles.some((file) => /^index-[\w-]+\.css$/.test(file)), 'entry CSS must be emitted in assets/ for long-term caching')
+  const scripts = assetFiles.filter((file) => file.endsWith('.js'))
   assert.ok(scripts.length, 'bundled JavaScript exists')
   const bundle = (await Promise.all(scripts.map((file) => readFile(join(dist, 'assets', file), 'utf8')))).join('\n')
-  assert.match(bundle, /Powered by CF-Server-Monitor/)
+  assert.match(bundle, /Powered by CF Server Monitor/)
   assert.doesNotMatch(bundle, /\/admin\/api\b|\/updateDatabase\b|\/clearHistory\b|\/save_settings\b/)
   return dist
 }
@@ -163,7 +167,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     const site = await mockSite(t, { assets })
     await opened(t, browser, site, { intervalMaxMs: 100 })
     const session = await dashboard(browser, site)
-    await browser.wait('document.querySelector("footer")?.textContent.includes("Powered by CF-Server-Monitor")', 'attribution')
+    await browser.wait('document.querySelector("footer")?.textContent.includes("Powered by CF Server Monitor")', 'attribution')
     await browser.wait('document.querySelector("article.card").textContent.includes("12.0%")', 'initial CPU')
     session.send({ type: 'ping', ts: 17 })
     const pong = await until(() => session.messages.find(({ type }) => type === 'pong'), 'application pong')
@@ -208,25 +212,23 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await detail(browser, site)
     assert.deepEqual(records(http(site)), [
       ['/api/config', 200, null, null],
-      // Speculative boot list request, refused (403, no data) before the
-      // config-driven challenge exchange completes.
-      ['/api/servers', 403, null, null],
       ['/api/config', 200, 'qa-challenge-1', null],
       ['/api/servers', 200, null, 'qa-verified-1'],
       ['/api/server', 200, null, 'qa-verified-1'],
       ['/api/history/all', 200, null, 'qa-verified-1']
-    ])
+    ], 'zero speculative /api/servers 403 before Turnstile exchange')
+    const beforeReturn = http(site).length
     await browser.click('.brand-btn')
     await dom(browser, '.card-name', 'QA Edge')
-    await until(() => http(site).length === 7 && http(site).at(-1).status === 200, 'return to dashboard')
+    await until(() => site.sessions.filter(({ entry }) => entry.query.subscribe === 'all').length === 2, 'reconnected dashboard WS on return')
+    assert.equal(http(site).length, beforeReturn, 'route round-trip reuses in-memory list with 0 extra /api/servers')
     const beforeReload = http(site).length
     const previousTimeOrigin = await browser.run('performance.timeOrigin')
     await browser.send('Page.reload', { ignoreCache: true })
     await browser.wait(`performance.timeOrigin !== ${previousTimeOrigin} && !!document.querySelector(".card-name")`, 'fresh JS context after reload')
     assert.deepEqual(records(http(site).slice(beforeReload)), [
-      ['/api/config', 200, null, 'qa-verified-1'], ['/api/servers', 200, null, 'qa-verified-1']
-    ])
-    assert.equal(http(site)[beforeReload].verified, true)
+      ['/api/config', 200, null, null], ['/api/servers', 200, null, 'qa-verified-1']
+    ], 'initial /api/config omits X-Turnstile-Verified and /api/servers reuses cached credential')
     assert.deepEqual(await browser.run('window.qaChallenges'), [])
     assert.equal(await browser.run(storage(verifiedKey)), 'qa-verified-1')
 
@@ -237,6 +239,8 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await until(() => http(site).slice(beforeExpiry).filter(({ credential }) => credential === 'qa-verified-1').length === 2, 'concurrent stale requests')
     await challenge(browser, 1)
     await dom(browser, 'h1', 'QA Edge')
+    await until(() => http(site).slice(beforeExpiry).filter(({ status, credential }) => status === 200 && credential === 'qa-verified-2').length === 2,
+      'both retried detail and history requests complete')
     const sinceExpiry = http(site).slice(beforeExpiry)
     assert.deepEqual(records(sinceExpiry), [
       ['/api/server', 403, null, 'qa-verified-1'],
@@ -257,12 +261,9 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
       await opened(t, browser, site)
       await admin(browser, site)
       assert.equal(await browser.run('sessionStorage.getItem("qa-challenge-renders")'), null)
-      // The boot script speculatively requests the list in parallel with
-      // config; the Worker refuses it (401, no data) and the config flow
-      // still redirects before anything is rendered or challenged.
+      // Boot script only prefetches /api/config; never fires speculative /api/servers 401.
       assert.deepEqual(records(http(site)), [
-        ['/api/config', 200, null, null],
-        ['/api/servers', 401, null, null]
+        ['/api/config', 200, null, null]
       ])
       assert.deepEqual(ws(site), [])
     })
@@ -290,9 +291,11 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
       el.querySelector('.card-name')?.textContent === 'QA Hidden' &&
       [...el.querySelectorAll('.region-pill')].some(pill => pill.textContent === 'Hidden'))`), true)
     assert.deepEqual(http(site).map(({ path }) => path), ['/api/config', '/api/servers'])
-    // The boot script prefetches each base's config and server list in parallel.
-    assert.deepEqual(http(remote).map(({ path }) => path), ['/api/config', '/api/servers'])
-    assert.ok([...http(site), ...http(remote)].every(({ authorization, token, credential, status }) =>
+    assert.deepEqual(http(remote).map(({ path, authorization, status }) => [path, authorization, status]), [
+      ['/api/config', null, 200],
+      ['/api/servers', bearer, 200]
+    ])
+    assert.ok(http(site).every(({ authorization, token, credential, status }) =>
       authorization === bearer && token === null && credential === null && status === 200))
     assert.deepEqual(await browser.run('window.qaChallenges'), [])
   })
@@ -326,11 +329,9 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     const site = await mockSite(t, { assets })
     await opened(t, browser, site, { bases: [site.origin, remote.origin] }, remote)
     await browser.wait('!!document.querySelector("#qa-turnstile")', 'secondary Turnstile prompt')
-    // The speculative boot list request gets a 403; the boot config
-    // prefetch already learned the secondary Turnstile site key, so the
-    // app challenges first instead of probing the list again.
+    // Secondary /api/config reveals turnstile_enabled=true before any /api/servers request is sent.
     assert.deepEqual(records(http(remote)), [
-      ['/api/config', 200, null, null], ['/api/servers', 403, null, null]
+      ['/api/config', 200, null, null]
     ])
     assert.equal(http(remote)[0].verified, false)
     const secondaryCache = `${verifiedKey}::${remote.origin}`
@@ -346,10 +347,10 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await until(() => remote.sessions.some(({ entry }) => entry.query.subscribe === 'east'), 'secondary detail WS')
     assert.deepEqual(records(http(site)), [['/api/config', 200, null, null], ['/api/servers', 200, null, null]])
     const remoteHttp = http(remote)
-    assert.deepEqual(records(remoteHttp.slice(2, 4)), [
+    assert.deepEqual(records(remoteHttp.slice(1, 3)), [
       ['/api/config', 200, 'qa-challenge-1', null], ['/api/servers', 200, null, 'qa-verified-1']
     ])
-    assert.deepEqual(records(remoteHttp.slice(4)).sort(), [
+    assert.deepEqual(records(remoteHttp.slice(3)).sort(), [
       ['/api/history/all', 200, null, 'qa-verified-1'], ['/api/server', 200, null, 'qa-verified-1']
     ])
     assert.deepEqual(await browser.run('window.qaChallenges'), ['secondary-qa-key'])
@@ -382,9 +383,6 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await browser.click('.modal-box button[aria-label="Close"]')
     assert.deepEqual(records(http(site)), [
       ['/api/config', 200, null, null],
-      // Speculative boot list request, refused (403, no data) before the
-      // config-driven challenge exchange completes.
-      ['/api/servers', 403, null, null],
       ['/api/config', 200, 'qa-challenge-1', null],
       ['/api/servers', 200, null, 'qa-verified-1'], ['/api/server', 200, null, 'qa-verified-1'],
       ['/api/history/all', 200, null, 'qa-verified-1'], ['/api/theme_options', 200, null, 'qa-verified-1']
@@ -401,6 +399,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await browser.click('.filter-pill', '30m')
     await challenge(browser, 2)
     await dom(browser, '.banner.error span', 'Still forbidden after verification')
+    assert.equal(await browser.run(storage(verifiedKey)), null, 'failed _retried403 must clear the rejected credential')
     assert.equal(await browser.run('performance.timeOrigin'), pageTime)
     assert.deepEqual(await browser.run('window.qaChallenges'), ['qa-site-key', 'qa-site-key'])
     await browser.click('.filter-pill', '1h')
@@ -410,7 +409,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
       ['/api/history/all', 403, null, 'qa-verified-1'],
       ['/api/config', 200, 'qa-challenge-2', null],
       ['/api/history/all', 403, null, 'qa-verified-2'],
-      ['/api/history/all', 401, null, 'qa-verified-2']
+      ['/api/history/all', 401, null, null]
     ])
     assert.ok(http(site).every(({ authorization }) => authorization === bearer))
   })
@@ -457,9 +456,8 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     assert.equal(await browser.run(text(columns)), '3', 'reset must not restore the stale startup default of four columns')
     assert.equal(await browser.run(`document.querySelector(${JSON.stringify(summary)}).checked`), false, 'reset uses the acknowledged server normalization')
     assert.equal(await browser.run(storage('cfsm_mono_theme_options')), null)
-    // Boot phase records: config, speculative servers (403), challenge
-    // exchange, servers (200) — the save flow starts after those four.
-    assert.deepEqual(records(http(site).slice(4)), [
+    // Boot phase records: config, challenge exchange, servers (200) — save flow starts after those three.
+    assert.deepEqual(records(http(site).slice(3)), [
       ['/api/theme_options', 403, null, 'qa-verified-1'],
       ['/api/config', 200, 'qa-challenge-2', null],
       ['/api/theme_options', 200, null, 'qa-verified-2']
@@ -478,7 +476,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
       await dom(browser, '.header-actions a[href="/admin#/admin"]', login ? 'Admin' : 'Sign In')
       const worker = 'footer .update-pill'
       const agent = '.detail-hero .agent-update-pill'
-      assert.equal(await browser.run('document.querySelector("footer a").title'), 'CF-Server-Monitor 2.7.12 Beta')
+      assert.equal(await browser.run('document.querySelector("footer a").title'), 'CF Server Monitor 2.7.12 Beta')
       assert.equal(await browser.run(`Array.from(document.querySelectorAll('.hero-badges .pill'), el =>
         el.textContent.trim()).includes('Agent 1.3.2')`), true)
       if (login) {
@@ -612,6 +610,8 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
   })
 
   await t.test('liquid glass enables ambient light field, pointer specular glint, and dark mode toggle', async (t) => {
+    await browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
+    t.after(() => browser.send('Emulation.setEmulatedMedia', { features: [] }))
     const site = await mockSite(t, { assets })
     await opened(t, browser, site)
     await dashboard(browser, site)
@@ -630,10 +630,13 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     assert.match(initial.cardBackdrop, /blur\(/)
 
     const rect = await browser.run(`(() => {
-      const r = document.querySelector('article.card').getBoundingClientRect();
+      const card = document.querySelector('article.card');
+      card.scrollIntoView({ block: 'center' });
+      const r = card.getBoundingClientRect();
       return { x: r.left + r.width * 0.75, y: r.top + r.height * 0.25 };
     })()`)
-    await browser.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y })
+    await browser.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x - 4, y: rect.y, pointerType: 'mouse' })
+    await browser.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y, pointerType: 'mouse' })
     await browser.wait(`!!document.querySelector('article.card').style.getPropertyValue('--glass-mx')`, 'pointer glint CSS vars updated')
 
     await browser.click('button[aria-label="Toggle theme"]')
@@ -664,7 +667,7 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
   await t.test('card runtime switches and detail charts preserve disabled, timeout and measured zero', async (t) => {
     const site = await mockSite(t, {
       assets, config: { show_tf: false, show_three_net_details: false },
-      runtime: { show_tf: 'true', show_three_net_details: 'true', custom_ct_name: 'Timeout ISP',
+      runtime: { show_tf: 'true', show_three_net_details: true, custom_ct_name: 'Timeout ISP',
         custom_cu_name: 'Zero ISP', custom_cm_name: 'Disabled ISP' }
     })
     await opened(t, browser, site)
@@ -1004,7 +1007,12 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     await browser.run(`[...document.querySelectorAll('article.card')]
       .find(el => el.querySelector('.card-name')?.textContent === 'QA Remote').click()`)
     await dom(browser, 'h1', 'QA Remote')
-    const remoteDetail = await until(() => remote.sessions[1], 'secondary detail WS')
+    // Per P1-4, route transition must NOT silently clear timeout or auto-reconnect.
+    await dom(browser, '.banner .btn-primary', 'Resume')
+    await delay(150)
+    assert.equal(remote.sessions.length, 1, 'navigating to detail must not silently reconnect a timed-out base')
+    await browser.click('.banner .btn-primary', 'Resume')
+    const remoteDetail = await until(() => remote.sessions[1], 'secondary detail WS after explicit Resume')
     assert.deepEqual(remoteDetail.entry.query, { subscribe: 'east' })
     await until(() => remoteDetail.closed, 'secondary detail also times out')
     assert.deepEqual(http(remote).filter(({ path }) => path === '/api/config').map(({ status }) => status), [200],
@@ -1030,7 +1038,8 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
     assert.equal(resumed.entry.status, 101)
     assert.deepEqual(resumed.messages, [{ type: 'subscribe', scope: 'all', ids: ['edge-1'] }])
     assert.equal(ws(site).length, 2)
-    assert.deepEqual(http(site).map(({ path }) => path), ['/api/config', '/api/servers'])
+    assert.deepEqual(http(site).map(({ path }) => path), ['/api/config', '/api/servers', '/api/servers'],
+      'Resume after hidden->visible while timed out must sync 1 REST /api/servers before reconnecting WS')
   })
 
   await t.test('dashboard hide cancels a queued WS flush and discards its samples before reconnect', async (t) => {
@@ -1182,5 +1191,787 @@ test('production build in Chromium against real loopback HTTP and WebSocket', { 
       ['/api/history/all', 200, { id: 'edge-1', hours: '1' }],
       ['/api/server', 200, { id: 'edge-1' }]
     ])
+  })
+
+  await t.test('cold start with stale Turnstile credential when Turnstile is disabled succeeds with zero 400s and clears stale token', async (t) => {
+    const site = await mockSite(t, { assets, isPublic: true, turnstile: false })
+    const firstException = browser.exceptions.length
+    t.after(() => traceRequests(t, t.name, site))
+    const blank = await browser.open(site)
+    t.after(async () => {
+      await blank()
+      assert.deepEqual(browser.exceptions.slice(firstException), [], 'no uncaught app exceptions')
+    })
+    await dashboard(browser, site)
+    await browser.run(`localStorage.setItem(${JSON.stringify(verifiedKey)}, "stale-token-from-past")`)
+    const beforeReload = http(site).length
+    const prevTimeOrigin = await browser.run('performance.timeOrigin')
+    await browser.send('Page.reload', { ignoreCache: true })
+    await browser.wait(`performance.timeOrigin !== ${prevTimeOrigin} && !!document.querySelector(".card-name")`, 'reloaded cleanly without 400')
+    assert.deepEqual(records(http(site).slice(beforeReload)), [
+      ['/api/config', 200, null, null],
+      ['/api/servers', 200, null, null]
+    ])
+    assert.equal(await browser.run(storage(verifiedKey)), null, 'stale credential deleted once Turnstile is off')
+  })
+
+  await t.test('0ms public sanitized snapshot renders before /api/config resolves and immediately purges when Turnstile turns on or site turns private', async (t) => {
+    let configGate = null
+    let mode = 'public'
+    const site = await mockSite(t, {
+      assets,
+      async route({ entry, json }) {
+        if (entry.path !== '/api/config') return false
+        if (configGate) await configGate.promise
+        if (mode === 'turnstile') {
+          json(200, { data: {
+            is_public: true, authorization: false, turnstile_enabled: true,
+            turnstile_site_key: 'qa-site-key', verified: false, default_language: 'en', site_title: 'QA Monitor'
+          } })
+          return true
+        }
+        if (mode === 'private') {
+          json(200, { data: {
+            is_public: false, authorization: false, turnstile_enabled: false,
+            turnstile_site_key: '', verified: true, default_language: 'en', site_title: 'QA Monitor'
+          } })
+          return true
+        }
+        return false
+      }
+    })
+    t.after(() => configGate?.resolve())
+    await opened(t, browser, site)
+    await dashboard(browser, site)
+    const snapRaw = await browser.run(storage('cfsm_mono_servers_snapshot_v1'))
+    assert.ok(snapRaw && JSON.parse(snapRaw).isPublic === true, 'public anonymous visit saves sanitized snapshot')
+
+    // Switch backend to Turnstile-on and hold /api/config to observe 0ms snapshot render followed by immediate purge.
+    mode = 'turnstile'
+    configGate = Promise.withResolvers()
+    const prevOrigin1 = await browser.run('performance.timeOrigin')
+    await browser.send('Page.reload', { ignoreCache: true })
+    await browser.wait(`performance.timeOrigin !== ${prevOrigin1} && document.querySelector(".card-name")?.textContent === "QA Edge"`,
+      '0ms snapshot painted while /api/config is still pending')
+    assert.equal(await browser.run('document.querySelector("main")?.dataset.snapshot'), '1')
+
+    // Release /api/config (turnstile_enabled: true): snapshot UI & storage must purge immediately before challenge completes.
+    configGate.resolve()
+    configGate = null
+    await browser.wait('!!document.querySelector("#qa-turnstile")', 'Turnstile modal opened')
+    assert.equal(await browser.run('document.querySelectorAll("article.card").length'), 0, 'snapshot cards purged immediately')
+    assert.equal(await browser.run(storage('cfsm_mono_servers_snapshot_v1')), null, 'snapshot removed from localStorage')
+
+    // Also verify switching to private site purges snapshot and redirects to /admin#/admin.
+    await browser.run(`localStorage.setItem("cfsm_mono_servers_snapshot_v1", ${JSON.stringify(snapRaw)})`)
+    mode = 'private'
+    const prevOrigin2 = await browser.run('performance.timeOrigin')
+    await browser.send('Page.reload', { ignoreCache: true })
+    await browser.wait(`performance.timeOrigin !== ${prevOrigin2}`, 'reloaded into private mode')
+    await admin(browser, site)
+    assert.equal(await browser.run(storage('cfsm_mono_servers_snapshot_v1')), null, 'private redirect deleted snapshot')
+  })
+
+  await t.test('detail init merges range switch before /api/config resolves and selective Retry only retries failed endpoint', async (t) => {
+    const configGate = Promise.withResolvers()
+    t.after(configGate.resolve)
+    let failHistoryOnce = true
+    const site = await mockSite(t, {
+      assets,
+      async route({ entry, json }) {
+        if (entry.path === '/api/config') {
+          await configGate.promise
+          return false
+        }
+        if (entry.path === '/api/history/all' && failHistoryOnce) {
+          failHistoryOnce = false
+          json(500, { error: 'History temporarily failed' })
+          return true
+        }
+        return false
+      }
+    })
+    await opened(t, browser, site, { hash: '#/server/edge-1' })
+    await browser.wait('!!document.querySelector(".range-scroll .filter-pill")', 'range toolbar mounted')
+    // User switches range to 1h BEFORE /api/config finishes resolving.
+    await browser.click('.range-scroll .filter-pill', '1h')
+    await dom(browser, '.range-scroll .filter-pill.active', '1h')
+    assert.equal(http(site).filter(({ path }) => path === '/api/history/all').length, 0, 'no history request before config resolves')
+
+    configGate.resolve()
+    await dom(browser, 'h1', 'QA Edge')
+    await dom(browser, '.banner.error span', 'History temporarily failed')
+    assert.deepEqual(
+      http(site).filter(({ path }) => path === '/api/history/all').map(({ query, status }) => [query.hours, status]),
+      [['1', 500]],
+      'only the merged 1h range was requested (no redundant 0.167 query)'
+    )
+
+    // Clicking Retry must ONLY retry /api/history/all and must NOT re-query /api/server.
+    const serverCallsBeforeRetry = http(site).filter(({ path }) => path === '/api/server').length
+    await browser.click('.banner.error button', 'Retry')
+    await browser.wait('!document.querySelector(".banner.error")', 'history retry succeeded')
+    assert.equal(http(site).filter(({ path }) => path === '/api/server').length, serverCallsBeforeRetry,
+      'selective Retry must not re-request already succeeded /api/server')
+    assert.deepEqual(
+      http(site).filter(({ path }) => path === '/api/history/all').map(({ query, status }) => [query.hours, status]),
+      [['1', 500], ['1', 200]]
+    )
+  })
+
+  await t.test('strict show_three_net_details === true, multi-site line name isolation, and zero JWT leak to cross-origin public secondary', async (t) => {
+    const secondary = await mockSite(t, {
+      isPublic: true, hostname: 'localhost', hiddenNode: null,
+      config: { custom_ct_name: 'Secondary CT', custom_cu_name: 'Secondary CU' },
+      runtime: { show_three_net_details: 'true' }, // string "true" must be rejected!
+      node: makeNode({ id: 'sec-1', name: 'QA Secondary', sort_order: 30 })
+    })
+    const primary = await mockSite(t, {
+      assets, isPublic: false, hiddenNode: null,
+      config: { custom_ct_name: 'Primary CT', custom_cu_name: 'Primary CU' },
+      runtime: { show_three_net_details: true }
+    })
+    await opened(t, browser, primary, { login: true, bases: [primary.origin, secondary.origin] }, secondary)
+    await dashboard(browser, primary, ['edge-1'])
+    await until(() => secondary.sessions[0]?.messages.length, 'secondary WS connected')
+    await browser.wait(`[...document.querySelectorAll(".card-name")].some(el => el.textContent === "QA Secondary")`, 'secondary card rendered')
+
+    const cardThreeNet = await browser.run(`Array.from(document.querySelectorAll("article.card"), card => ({
+      name: card.querySelector(".card-name")?.textContent.trim(),
+      hasThreeNet: !!card.querySelector(".ping-strip"),
+      labels: [...card.querySelectorAll(".ping-name")].map(el => el.textContent.trim())
+    }))`)
+    const priCard = cardThreeNet.find((c) => c.name === 'QA Edge')
+    const secCard = cardThreeNet.find((c) => c.name === 'QA Secondary')
+    assert.equal(priCard.hasThreeNet, true)
+    assert.deepEqual(priCard.labels, ['Primary CT', 'Primary CU'])
+    assert.equal(secCard.hasThreeNet, false, 'string "true" and primary switch must not enable three-net on secondary')
+
+    // Cross-origin public secondary must never receive primary JWT in HTTP or WS
+    assert.ok(http(secondary).every(({ authorization }) => authorization === null), 'no JWT header leaked to public secondary')
+    assert.equal(secondary.sessions[0].entry.query.token, undefined, 'no JWT token query leaked to public secondary WS')
+
+    // Navigate to secondary detail: probe labels must use secondary config names, never primary names!
+    await browser.run(`[...document.querySelectorAll("article.card")].find(el => el.querySelector(".card-name")?.textContent === "QA Secondary").click()`)
+    await dom(browser, 'h1', 'QA Secondary')
+    const probeLabels = await browser.run(`[...document.querySelectorAll(".probe-label")].map(el => el.textContent.trim())`)
+    assert.deepEqual(probeLabels, ['Secondary CT', 'Secondary CU'])
+  })
+
+  await t.test('disk history empty state hides disk chart and missing live disk never fakes live bar from history', async (t) => {
+    // Part A: live disk exists, history has NO disk -> disk history chart must NOT render.
+    const siteNoHistDisk = await mockSite(t, { assets, node: makeNode({ disk: { read_bps: 4096, write_bps: 2048 } }) })
+    await opened(t, browser, siteNoHistDisk, { hash: '#/server/edge-1' })
+    await dom(browser, 'h1', 'QA Edge')
+    await browser.wait('document.querySelectorAll(".charts-grid > .chart-panel").length >= 2', 'base charts mounted')
+    const hasDiskChartA = await browser.run(`[...document.querySelectorAll(".chart-title")].some(el => /Disk/.test(el.textContent))`)
+    assert.equal(hasDiskChartA, false, 'no Disk IO history chart when history rows lack valid disk')
+
+    // Part B: live disk missing, history HAS disk -> chart renders, but live .disk-metrics-bar must NOT render.
+    const siteHistOnlyDisk = await mockSite(t, {
+      assets,
+      node: makeNode({ disk: undefined }),
+      history: [1, 2].map((i) => ({
+        timestamp: Date.now() - (3 - i) * 60000,
+        cpu: 10 * i,
+        disk: { read_bps: 1024 * i, write_bps: 2048 * i, read_iops: 10, write_iops: 5, await_ms: 1.2, util: 5 }
+      }))
+    })
+    await opened(t, browser, siteHistOnlyDisk, { hash: '#/server/edge-1' })
+    await dom(browser, 'h1', 'QA Edge')
+    await chartPanel(browser, 'Disk IO Throughput')
+    assert.equal(await browser.run('!!document.querySelector(".disk-metrics-bar")'), false,
+      'history disk must never masquerade as live disk metrics bar')
+  })
+
+  await t.test('HTTP 200 HTML non-JSON error page surfaces explicit error banner with Retry instead of empty dashboard', async (t) => {
+    let returnHtml = true
+    const htmlProxySite = await mockSite(t, {
+      assets,
+      route({ entry, res }) {
+        if (entry.path !== '/api/servers' || !returnHtml) return false
+        returnHtml = false
+        entry.status = 200
+        res.writeHead(200, { 'content-type': 'text/html' }).end('<html><body>502 Bad Gateway</body></html>')
+        return true
+      }
+    })
+    await opened(t, browser, htmlProxySite)
+    await browser.wait('!!document.querySelector(".banner.error")', 'error banner shown on HTTP 200 HTML proxy page')
+    assert.equal(await browser.run('!!document.querySelector(".banner.error button")'), true, 'Retry button visible')
+    await browser.click('.banner.error button', 'Retry')
+    await dom(browser, '.card-name', 'QA Edge')
+  })
+
+  await t.test('dashboard preserves backend stats.online baseline and ignores stale timestamp when last_updated is fresh', async (t) => {
+    const now = Date.now()
+    const site = await mockSite(t, {
+      assets,
+      route({ entry, json }) {
+        if (entry.path !== '/api/servers') return false
+        json(200, { data: {
+          servers: [
+            makeNode({ id: 'edge-1', name: 'QA Edge', last_updated: now - 10000, report_timestamp: undefined, timestamp: now - 900000 }),
+            makeNode({ id: 'edge-2', name: 'QA Two', last_updated: now - 600000, report_timestamp: undefined, timestamp: now - 1000 })
+          ],
+          stats: { total: 2, online: 2, offline: 0 },
+          regionStats: { cn: 2 },
+          latestReportUpdates: [],
+          sysConfig: {}
+        } })
+        return true
+      }
+    })
+    await opened(t, browser, site)
+    await dashboard(browser, site, ['edge-1', 'edge-2'])
+    // Backend reported stats.online=2; Dashboard must preserve baseline 2 / 2 rather than overwriting it on load.
+    await dom(browser, '.summary-card:first-child .summary-value', '2 / 2')
+    // Card online dots still strictly follow last_updated (< 5m) and ignore timestamp.
+    const dots = await browser.run(`Array.from(document.querySelectorAll("article.card"), card => [
+      card.querySelector(".card-name").textContent.trim(), !!card.querySelector(".status-dot.online")
+    ])`)
+    assert.deepEqual(dots, [['QA Edge', true], ['QA Two', false]])
+  })
+
+  await t.test('theme_options incremental diff storage never shadows untouched server updates; settings full live preview rolls back on cancel and handles 401', async (t) => {
+    let serverTheme = { viewMode: 'grid', gridColumns: 4, cardDensity: 'comfortable' }
+    let reject401 = false
+    const site = await mockSite(t, {
+      assets,
+      route({ entry, json }) {
+        if (entry.path === '/api/config') {
+          json(200, { data: {
+            is_public: true, authorization: entry.authorization === bearer, turnstile_enabled: false,
+            turnstile_site_key: '', verified: true, default_language: 'en', site_title: 'QA Monitor',
+            theme_options: serverTheme
+          } })
+          return true
+        }
+        if (entry.path === '/api/theme_options' && reject401) {
+          json(401, { error: 'Session expired' })
+          return true
+        }
+        return false
+      }
+    })
+    await opened(t, browser, site)
+    await dashboard(browser, site)
+
+    // Visitor toggles Table view on Dashboard: localStorage MUST store ONLY the sparse diff {"viewMode":"table"}.
+    await browser.click('.view-segments button', 'Table')
+    await browser.wait('!!document.querySelector(".nodes-table")', 'table view active')
+    assert.deepEqual(JSON.parse(await browser.run(storage('cfsm_mono_theme_options'))), { viewMode: 'table' },
+      'localStorage stores only visitor-changed diff keys')
+
+    // Admin updates server defaults to compact density & 3 columns -> visitor reload MUST inherit them while keeping viewMode=table.
+    serverTheme = { viewMode: 'grid', gridColumns: 3, cardDensity: 'compact' }
+    const prevOrigin = await browser.run('performance.timeOrigin')
+    await browser.send('Page.reload', { ignoreCache: true })
+    await browser.wait(`performance.timeOrigin !== ${prevOrigin} && !!document.querySelector(".nodes-table")`, 'reloaded with sparse override')
+    await browser.click('.view-segments button', 'Cards')
+    await browser.wait('!!document.querySelector(".cards-grid.density-3.is-compact")', 'visitor inherited server compact & 3-col defaults')
+    assert.equal(await browser.run(storage('cfsm_mono_theme_options')), null, 'matching site defaults removes empty local diff')
+
+    // Full live preview in ThemeSettingsModal: toggling Show Summary & Compact previews immediately and reverts on Close without Save.
+    await browser.click('button[title="Theme Settings"]')
+    await browser.wait('!!document.querySelector(".modal-box .opt-row button")', 'settings opened')
+    await browser.click('.modal-box .opt-row button', 'Comfortable')
+    await browser.run('document.querySelector(".modal-box label.opt-row input[type=checkbox]").click()')
+    await browser.wait('!document.querySelector(".summary-grid") && !document.querySelector(".cards-grid.is-compact")',
+      'all options live-previewed immediately before saving')
+    await browser.click('.modal-box button[aria-label="Close"]')
+    await browser.wait('!!document.querySelector(".summary-grid") && !!document.querySelector(".cards-grid.is-compact")',
+      'closing without save rolled back all live previews')
+
+    // Logged-in admin receiving 401 on Save to Server updates authorization=false and shows /admin#/admin link.
+    const adminSite = await mockSite(t, {
+      assets,
+      route({ entry, json }) {
+        if (entry.path === '/api/theme_options') {
+          json(401, { error: 'Session expired' })
+          return true
+        }
+        return false
+      }
+    })
+    await opened(t, browser, adminSite, { login: true })
+    await dashboard(browser, adminSite, ['edge-1', 'hidden-2'])
+    await browser.click('button[title="Theme Settings"]')
+    await browser.wait('!!document.querySelector(".modal-box button")', 'admin settings opened')
+    await browser.click('.modal-box button', 'Save to Server')
+    await browser.wait(`document.querySelector(".modal-box .relogin-link")?.getAttribute("href") === "/admin#/admin"`, '401 relogin prompt shown')
+    await dom(browser, '.header-actions a[href="/admin#/admin"]', 'Sign In')
+  })
+
+  await t.test('card three-net WS fusion, 48x12 mini sparkline, and offline relative duration tooltip', async (t) => {
+    const now = Date.now()
+    const onlineNode = makeNode({
+      id: 'edge-1', name: 'QA Edge', last_updated: now - 5000, report_timestamp: undefined,
+      ping_ct: false, loss_ct: false,
+      ping: [
+        { ts: now - 120000, ct: 20, cu: 15 },
+        { ts: now - 60000, ct: null, cu: 18 },
+        { ts: now - 10000, ct: 25, cu: 22 }
+      ],
+      loss: [
+        { ts: now - 120000, ct: 0, cu: 0 },
+        { ts: now - 60000, ct: null, cu: 0 },
+        { ts: now - 10000, ct: 0, cu: 0 }
+      ]
+    })
+    const offlineNode = makeNode({
+      id: 'edge-off', name: 'QA Offline', sort_order: 30,
+      last_updated: now - 18 * 60 * 1000, report_timestamp: undefined,
+      ping: [], loss: []
+    })
+    const site = await mockSite(t, {
+      assets,
+      route({ entry, json }) {
+        if (entry.path !== '/api/servers') return false
+        json(200, { data: {
+          servers: [onlineNode, offlineNode],
+          stats: { total: 2, online: 1, offline: 1 },
+          regionStats: { cn: 2 },
+          latestReportUpdates: [],
+          sysConfig: { show_three_net_details: true, custom_ct_name: 'CT', custom_cu_name: 'CU' }
+        } })
+        return true
+      }
+    })
+    await opened(t, browser, site)
+    const session = await dashboard(browser, site, ['edge-1', 'edge-off'])
+
+    const initialSpark = await browser.run(`(() => {
+      const card = document.querySelector('article.card');
+      const spark = card.querySelector('.ping-spark');
+      const offPill = [...document.querySelectorAll('article.card')][1].querySelector('.status-pill');
+      return {
+        hasThreeNetClass: card.classList.contains('has-three-net'),
+        sparkW: spark?.getAttribute('width'),
+        sparkH: spark?.getAttribute('height'),
+        polylines: card.querySelectorAll('.ping-spark polyline').length,
+        timeoutDots: card.querySelectorAll('.ping-spark circle').length,
+        ctText: card.querySelector('.ping-item .ping-val')?.textContent.trim(),
+        offTitle: offPill?.getAttribute('title') || ''
+      };
+    })()`)
+    assert.equal(initialSpark.hasThreeNetClass, true)
+    assert.equal(initialSpark.sparkW, '48')
+    assert.equal(initialSpark.sparkH, '12')
+    assert.ok(initialSpark.polylines >= 1, 'mini sparkline polyline rendered')
+    assert.equal(initialSpark.timeoutDots, 1, 'null timeout point renders micro dot on sparkline')
+    assert.equal(initialSpark.ctText, '25 ms')
+    assert.match(initialSpark.offTitle, /^Offline .*Last seen 18m ago$/)
+
+    const sparkPointsBefore = await browser.run('Array.from(document.querySelectorAll("article.card .ping-spark polyline"), el => el.getAttribute("points"))')
+
+    // P1: Pure CPU WS update at now + 2000 must NOT promote stale REST ping_ct: false over the newer 25 ms window!
+    sendSample(session, now + 2000, { cpu: 73 })
+    await browser.wait('document.querySelector("article.card")?.textContent.includes("73.0%")', 'CPU-only WS applied')
+    await dom(browser, 'article.card .ping-item .ping-val', '25 ms')
+
+    // Live WS pushes newer ping_ct=48 & loss_ct=5 -> card fuses live text reading ONLY; sparkline MUST NOT fabricate points from WS.
+    sendSample(session, now + 5000, { ping_ct: 48, loss_ct: 5 })
+    await browser.wait('document.querySelector("article.card .ping-item .ping-val")?.textContent.trim() === "48 ms"', 'WS fused live ping_ct')
+    await dom(browser, 'article.card .ping-item .ping-loss', '5%')
+    const sparkPointsAfter = await browser.run('Array.from(document.querySelectorAll("article.card .ping-spark polyline"), el => el.getAttribute("points"))')
+    assert.deepEqual(sparkPointsAfter, sparkPointsBefore, 'sparkline strictly reflects /api/servers window with zero fabricated WS points')
+
+    // Live WS disables CT channel via ping_ct: false, loss_ct: false -> CT channel hides immediately (never falls back to old window value).
+    sendSample(session, now + 10000, { ping_ct: false, loss_ct: false })
+    await browser.wait('!Array.from(document.querySelectorAll("article.card .ping-label-text"), el => el.textContent.trim()).includes("CT")', 'CT channel hidden immediately on WS false')
+    assert.deepEqual(http(site).map(({ path }) => path), ['/api/config', '/api/servers'])
+  })
+
+  await t.test('empty state reset, in-memory multi-dimensional sorting, and SummaryStrip quick-filter & busiest jump', async (t) => {
+    const now = Date.now()
+    const nodes = [
+      makeNode({ id: 'alpha', name: 'Alpha', sort_order: 1, cpu: 20, last_updated: now - 5000, report_timestamp: undefined }),
+      makeNode({ id: 'beta', name: 'Beta', sort_order: 2, cpu: 85, last_updated: now - 5000, report_timestamp: undefined }),
+      makeNode({ id: 'gamma', name: 'Gamma', sort_order: 3, cpu: 10, last_updated: now - 600000, report_timestamp: undefined })
+    ]
+    const site = await mockSite(t, {
+      assets,
+      route({ entry, json }) {
+        if (entry.path === '/api/servers') {
+          json(200, { data: { servers: nodes, stats: { total: 3, online: 2, offline: 1 }, regionStats: { cn: 3 }, latestReportUpdates: [], sysConfig: {} } })
+          return true
+        }
+        if (entry.path === '/api/server') {
+          const hit = nodes.find((n) => n.id === entry.query.id)
+          if (hit) { json(200, { data: { server: hit, latestReportUpdates: [], sysConfig: {} } }); return true }
+        }
+        if (entry.path === '/api/history/all') {
+          json(200, { data: { history: [{ timestamp: now - 60000, cpu: 85 }] } })
+          return true
+        }
+        return false
+      }
+    })
+    await opened(t, browser, site)
+    await dom(browser, '.card-name', 'Alpha')
+    await until(() => site.sessions[0]?.messages.length, 'dashboard WS subscribed')
+
+    const cardNames = () => browser.run('Array.from(document.querySelectorAll(".card-name"), el => el.textContent.trim())')
+    assert.deepEqual(await cardNames(), ['Alpha', 'Beta', 'Gamma'])
+
+    // Empty state + Reset Filters
+    await browser.run(`(() => {
+      const input = document.querySelector('.search-input');
+      input.value = 'no-such-node-xyz';
+      input.dispatchEvent(new Event('input'));
+    })()`)
+    await dom(browser, '.empty-state .empty-title', 'No matching nodes')
+    await browser.click('.empty-state button', 'Reset Filters')
+    await browser.wait('document.querySelectorAll("article.card").length === 3', 'filters reset')
+
+    // In-memory sorting by CPU descending -> ascending
+    await browser.run(`(() => {
+      const sel = document.querySelector('.sort-select');
+      sel.value = 'cpu';
+      sel.dispatchEvent(new Event('change'));
+    })()`)
+    await browser.wait('document.querySelector(".card-name")?.textContent.trim() === "Beta"', 'sorted by CPU desc')
+    assert.deepEqual(await cardNames(), ['Beta', 'Alpha', 'Gamma'])
+    await browser.click('.sort-dir-btn')
+    await browser.wait('document.querySelector(".card-name")?.textContent.trim() === "Gamma"', 'sorted by CPU asc')
+    assert.deepEqual(await cardNames(), ['Gamma', 'Alpha', 'Beta'])
+
+    // SummaryStrip Nodes card quick-filters offline nodes
+    await browser.click('.summary-card:first-child')
+    await browser.wait('document.querySelectorAll("article.card").length === 1', 'offline quick-filter active')
+    assert.deepEqual(await cardNames(), ['Gamma'])
+    await browser.click('.summary-card:first-child')
+    await browser.wait('document.querySelectorAll("article.card").length === 3', 'offline quick-filter cleared')
+
+    // SummaryStrip Busiest Node card jumps directly to Beta detail
+    await browser.click('.summary-card:nth-child(2)')
+    await dom(browser, 'h1', 'Beta')
+    assert.deepEqual(http(site).filter(({ path }) => path === '/api/servers').length, 1, 'sorting and filtering emit zero REST requests')
+  })
+
+  await t.test('8-channel latency chart renders 8 unique styles and legend hover focuses a single curve', async (t) => {
+    const now = Date.now()
+    const node = makeNode({
+      ping_ct: 10, ping_cu: 20, ping_cm: 30, ping_bd: 40,
+      ping_node_1: 50, ping_node_2: 60, ping_node_3: 70, ping_node_4: 80
+    })
+    const history = [1, 2, 3].map((i) => ({
+      timestamp: now - (4 - i) * 60000,
+      cpu: 10 * i,
+      ping_ct: 10 + i, ping_cu: 20 + i, ping_cm: 30 + i, ping_bd: 40 + i,
+      ping_node_1: 50 + i, ping_node_2: 60 + i, ping_node_3: 70 + i, ping_node_4: 80 + i
+    }))
+    const site = await mockSite(t, { assets, node, history })
+    await opened(t, browser, site, { hash: '#/server/edge-1' })
+    await dom(browser, 'h1', 'QA Edge')
+    const latencyPanel = await chartPanel(browser, 'Latency History (ms)')
+    const styles = await browser.run(`Array.from(document.querySelectorAll('${latencyPanel} .series-group polyline'), el =>
+      [el.getAttribute('stroke'), el.getAttribute('stroke-dasharray'), el.getAttribute('stroke-width')].join('|'))`)
+    assert.equal(styles.length, 8)
+    assert.equal(new Set(styles).size, 8, 'all 8 channels must have unique visual styles')
+
+    // Hovering first legend item focuses first series and dims the remaining 7 to opacity 0.22.
+    const legendPos = await browser.run(`(() => {
+      const el = document.querySelector('${latencyPanel} .legend-item:first-child');
+      el.scrollIntoView({ block: 'center' });
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`)
+    await browser.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: legendPos.x, y: legendPos.y })
+    await browser.wait(`document.querySelector('${latencyPanel} .legend-item:first-child').classList.contains('is-focused')`, 'legend focused')
+    const opacities = await browser.run(`Array.from(document.querySelectorAll('${latencyPanel} .series-group'), el => el.style.opacity)`)
+    assert.equal(opacities[0], '1')
+    assert.ok(opacities.slice(1).every((o) => o === '0.22'), 'unfocused series dimmed to 0.22')
+
+    // P2-12: Clicking (hiding) the currently focused legend item immediately resets focusedKey so remaining series return to opacity 1.
+    await browser.run(`document.querySelector('${latencyPanel} .legend-item:first-child').click()`)
+    await browser.wait(`Array.from(document.querySelectorAll('${latencyPanel} .series-group'), el => el.style.opacity).every(o => o === '1')`,
+      'hiding focused legend clears dimmed opacity on remaining curves')
+  })
+
+  await t.test('P0-1: multi-site snapshot revokes secondary on Turnstile enable; detail prefill clears on 401', async (t) => {
+    let secondaryTurnstile = false
+    let detail401 = false
+    const primary = await mockSite(t, {
+      assets,
+      node: makeNode({ id: 'pri-1', name: 'Primary Node' }),
+      route({ entry, json }) {
+        if (entry.path === '/api/server' && detail401) {
+          json(401, { error: 'Unauthorized' })
+          return true
+        }
+        return false
+      }
+    })
+    const secondary = await mockSite(t, {
+      hostname: 'localhost',
+      node: makeNode({ id: 'sec-1', name: 'Secondary Public', sort_order: 30 }),
+      route({ entry, json }) {
+        if (entry.path === '/api/config' && secondaryTurnstile) {
+          json(200, { data: { is_public: true, turnstile_enabled: true, turnstile_site_key: 'sec-key', verified: false } })
+          return true
+        }
+        return false
+      }
+    })
+    await opened(t, browser, primary, { bases: [primary.origin, secondary.origin] }, secondary)
+    await browser.wait('document.querySelectorAll("article.card").length === 2', 'both sites rendered and snapshotted')
+    assert.ok(await browser.run(storage('cfsm_mono_servers_snapshot_v1')), 'multi-site public snapshot persisted')
+
+    // Secondary switches to Turnstile -> on reload, secondary snapshot card & localStorage snapshot are immediately revoked.
+    secondaryTurnstile = true
+    const prevOrigin = await browser.run('performance.timeOrigin')
+    await browser.send('Page.reload', { ignoreCache: true })
+    await browser.wait('performance.timeOrigin !== ' + prevOrigin + ' && !!document.querySelector("#qa-turnstile")', 'Turnstile prompted for secondary')
+    assert.equal(await browser.run(storage('cfsm_mono_servers_snapshot_v1')), null, 'snapshot containing newly Turnstile-gated secondary is cleared')
+    assert.equal(await browser.run('Array.from(document.querySelectorAll(".card-name"), el => el.textContent.trim()).includes("Secondary Public")'), false,
+      'revoked secondary card is immediately removed from DOM')
+
+    // Detail prefill from memory cache clears immediately when /api/server returns 401.
+    secondaryTurnstile = false
+    await opened(t, browser, primary)
+    await dom(browser, '.card-name', 'Primary Node')
+    await until(() => primary.sessions.find(({ entry }) => entry.query.subscribe === 'all')?.messages.length, 'primary WS subscribed')
+    detail401 = true
+    await browser.click('article.card')
+    await browser.wait('!document.querySelector("h1") && !!document.querySelector(".banner.error")',
+      'prefilled detail server immediately cleared on 401')
+  })
+
+  await t.test('P0-4: multi-site visibility recovery & Resume refresh only the needed site without duplicate /api/servers', async (t) => {
+    const primary = await mockSite(t, {
+      assets,
+      node: makeNode({ id: 'pri-1', name: 'Primary Fast' }),
+      config: { frontend_ws_timeout_minutes: 0 }
+    })
+    const secondary = await mockSite(t, {
+      hostname: 'localhost',
+      node: makeNode({ id: 'sec-1', name: 'Secondary Timeout', sort_order: 30 }),
+      config: { frontend_ws_timeout_minutes: 0.02 }
+    })
+    await opened(t, browser, primary, { bases: [primary.origin, secondary.origin] }, secondary)
+    await browser.wait('document.querySelectorAll("article.card").length === 2', 'both sites mounted')
+    await until(() => primary.sessions[0]?.messages.length && secondary.sessions[0]?.messages.length, 'both WS subscribed')
+
+    // Wait for secondary WS to time out while primary stays connected.
+    await browser.wait('document.body.textContent.includes("Resume Live")', 'secondary timeout banner visible')
+    assert.equal(http(primary).filter(({ path }) => path === '/api/servers').length, 1)
+    assert.equal(http(secondary).filter(({ path }) => path === '/api/servers').length, 1)
+
+    // Hide then restore visibility: ONLY healthy primary refreshes /api/servers (timed-out secondary stays untouched).
+    await setHidden(browser, true)
+    await until(() => primary.sessions[0].closed, 'primary closed on hide')
+    await setHidden(browser, false)
+    await until(() => primary.sessions.length >= 2 && primary.sessions[1].messages.length, 'primary reconnected on visible')
+    assert.equal(http(primary).filter(({ path }) => path === '/api/servers').length, 2, 'healthy primary refreshed once')
+    assert.equal(http(secondary).filter(({ path }) => path === '/api/servers').length, 1, 'timed-out secondary NOT refreshed on visible')
+
+    // Click Resume Live: ONLY timed-out secondary refreshes /api/servers (0 duplicate /api/servers on primary!).
+    await browser.click('.banner button', 'Resume Live')
+    await until(() => secondary.sessions.length >= 2 && secondary.sessions[1].messages.length, 'secondary resumed')
+    assert.equal(http(secondary).filter(({ path }) => path === '/api/servers').length, 2, 'timed-out secondary synced REST once on Resume')
+    assert.equal(http(primary).filter(({ path }) => path === '/api/servers').length, 2, 'healthy primary received ZERO duplicate /api/servers on Resume')
+  })
+
+  await t.test('Severe P1: concurrent visibility recovery on primary and Resume on secondary do not cancel each other WS reconnect', async (t) => {
+    let holdPrimarySecondServers = false
+    let releasePrimaryServers = null
+    const primary = await mockSite(t, {
+      assets,
+      node: makeNode({ id: 'pri-1', name: 'Primary Concurrent' }),
+      config: { frontend_ws_timeout_minutes: 0 },
+      route({ entry, json }) {
+        if (entry.path === '/api/servers' && holdPrimarySecondServers) {
+          holdPrimarySecondServers = false
+          new Promise((r) => { releasePrimaryServers = r }).then(() => {
+            json(200, { data: {
+              servers: [makeNode({ id: 'pri-1', name: 'Primary Concurrent' })],
+              stats: { total: 1, online: 1, offline: 0 },
+              regionStats: { cn: 1 },
+              latestReportUpdates: [],
+              sysConfig: {}
+            } })
+          })
+          return true
+        }
+        return false
+      }
+    })
+    const secondary = await mockSite(t, {
+      hostname: 'localhost',
+      node: makeNode({ id: 'sec-1', name: 'Secondary Concurrent', sort_order: 30 }),
+      config: { frontend_ws_timeout_minutes: 0.02 }
+    })
+    await opened(t, browser, primary, { bases: [primary.origin, secondary.origin] }, secondary)
+    await browser.wait('document.querySelectorAll("article.card").length === 2', 'both sites mounted')
+    await until(() => primary.sessions[0]?.messages.length && secondary.sessions[0]?.messages.length, 'both WS connected')
+    await browser.wait('document.body.textContent.includes("Resume Live")', 'secondary timed out')
+
+    // Hide then restore visibility while holding primary /api/servers in flight.
+    await setHidden(browser, true)
+    await until(() => primary.sessions[0].closed, 'primary closed on hide')
+    holdPrimarySecondServers = true
+    await setHidden(browser, false)
+    await until(() => typeof releasePrimaryServers === 'function', 'primary recovery /api/servers in flight')
+
+    // While primary recovery is STILL in flight, click Resume Live for secondary!
+    await browser.click('.banner button', 'Resume Live')
+    await until(() => secondary.sessions.length >= 2 && secondary.sessions[1].messages.length, 'secondary WS resumed while primary in flight')
+
+    // Now release primary recovery -> primary MUST STILL complete and reconnect its WS without being cancelled!
+    releasePrimaryServers()
+    await until(() => primary.sessions.length >= 2 && primary.sessions[1].messages.length,
+      'primary WS reconnected cleanly without being cancelled by concurrent secondary Resume')
+  })
+
+  await t.test('P1-2: offline->online WS transition persists in SummaryStrip after Detail round-trip', async (t) => {
+    const now = Date.now()
+    const nodes = [
+      makeNode({ id: 'edge-1', name: 'QA Edge', last_updated: now - 5000, report_timestamp: undefined }),
+      makeNode({ id: 'edge-2', name: 'Recovering Node', sort_order: 20, last_updated: now - 600_000, report_timestamp: undefined })
+    ]
+    const site = await mockSite(t, {
+      assets,
+      route({ entry, json }) {
+        if (entry.path === '/api/servers') {
+          json(200, { data: { servers: nodes, stats: { total: 2, online: 1, offline: 1 }, regionStats: { cn: 2 }, latestReportUpdates: [], sysConfig: {} } })
+          return true
+        }
+        if (entry.path === '/api/server') {
+          const hit = nodes.find((n) => n.id === entry.query.id)
+          if (hit) { json(200, { data: { server: hit, latestReportUpdates: [], sysConfig: {} } }); return true }
+        }
+        if (entry.path === '/api/history/all') {
+          json(200, { data: { history: [{ timestamp: now - 60000, cpu: 15 }] } })
+          return true
+        }
+        return false
+      }
+    })
+    await opened(t, browser, site)
+    const session = await dashboard(browser, site, ['edge-1', 'edge-2'])
+    await browser.wait('document.querySelector(".summary-card:first-child")?.textContent.includes("1 / 2")', 'SummaryStrip starts at 1 / 2')
+
+    // Recovering Node transitions offline -> online via WS.
+    session.send({ type: 'batchUpdate', ts: now + 1000, updates: [
+      { serverId: 'edge-2', samples: [{ ts: now + 1000, data: { cpu: 22 } }] }
+    ] })
+    await browser.wait('document.querySelector(".summary-card:first-child")?.textContent.includes("2 / 2")', 'SummaryStrip updated to 2 / 2')
+
+    // Navigate to Detail and back to Dashboard -> SummaryStrip MUST retain 2 / 2 without re-querying /api/servers.
+    await browser.click('article.card')
+    await dom(browser, 'h1', 'QA Edge')
+    await browser.click('.back-btn')
+    await browser.wait('document.querySelector(".summary-card:first-child")?.textContent.includes("2 / 2")', 'SummaryStrip preserved 2 / 2 after round-trip')
+    assert.equal(http(site).filter(({ path }) => path === '/api/servers').length, 1, 'round-trip reused memory cache with updated stats')
+  })
+
+  await t.test('P1-5: ThemeSettingsModal syncs late /api/config defaults and locks controls during in-flight save', async (t) => {
+    let releaseConfig
+    const configGate = new Promise((r) => { releaseConfig = r })
+    let releaseSave
+    const saveGate = new Promise((r) => { releaseSave = r })
+    let gatedConfig = true
+
+    const site = await mockSite(t, {
+      assets,
+      config: { theme_options: { viewMode: 'grid', gridColumns: 3, showSummary: false } },
+      route({ entry, json }) {
+        if (entry.path === '/api/config' && gatedConfig) {
+          gatedConfig = false
+          configGate.then(() => {
+            json(200, { data: {
+              is_public: true, authorization: true, turnstile_enabled: false, default_language: 'en',
+              theme_options: { viewMode: 'grid', gridColumns: 4, showSummary: false }
+            } })
+          })
+          return true
+        }
+        if (entry.path === '/api/theme_options') {
+          saveGate.then(() => {
+            json(200, { data: { theme_options: entry.body.theme_options } })
+          })
+          return true
+        }
+        return false
+      }
+    })
+
+    // Open page with delayed /api/config and open ThemeSettingsModal BEFORE /api/config resolves.
+    await opened(t, browser, site, { login: true })
+    await browser.wait("!!document.querySelector('.header-actions button.header-btn')", 'header mounted before /api/config resolved')
+    await browser.click('.header-actions button.header-btn')
+    const settings = '.modal-backdrop:not(.turnstile-backdrop) .modal-box'
+    await browser.wait('!!document.querySelector(' + JSON.stringify(settings) + ')', 'modal opened before /api/config resolved')
+
+    // User edits desktop columns to 3 BEFORE /api/config resolves; server will return gridColumns: 4, showSummary: false.
+    await browser.click(settings + ' button', '3')
+    assert.equal(await browser.run(text(settings + ' .opt-row:nth-of-type(3) .filter-pill.active')), '3')
+
+    // Now release /api/config -> modal keeps user's edited gridColumns: 3 while syncing untouched showSummary: false into draft!
+    releaseConfig()
+    await browser.wait('document.querySelector(' + JSON.stringify(settings + ' input[type="checkbox"]') + ').checked === false', 'modal synced untouched late /api/config defaults')
+    assert.equal(await browser.run(text(settings + ' .opt-row:nth-of-type(3) .filter-pill.active')), '3', 'user edited key preserved when late /api/config arrives')
+
+    // Closing modal rolls back to the NEW server baseline (showSummary: false, gridColumns: 4 -> no .density-3)!
+    await browser.click(settings + ' button[aria-label="Close"]')
+    await browser.wait('!document.querySelector(' + JSON.stringify(settings) + ')', 'modal closed')
+    assert.equal(await browser.run('!!document.querySelector(".summary-grid")'), false, 'late server baseline showSummary: false preserved on cancel')
+    assert.equal(await browser.run('!!document.querySelector(".cards-grid.density-3")'), false, 'cancelled user edit rolled back to late server baseline gridColumns: 4')
+
+    // Reopen and trigger in-flight save -> close, reset, and option rows are locked while saving.
+    await browser.click('button[title="Theme Settings"]')
+    await browser.wait('!!document.querySelector(' + JSON.stringify(settings) + ')', 'modal reopened')
+    await browser.click(settings + ' button', 'Save to Server')
+    await browser.wait('document.querySelector(' + JSON.stringify(settings) + ').classList.contains("is-saving")', 'modal entered saving state')
+    const locked = await browser.run('(() => {' +
+      'const box = document.querySelector(' + JSON.stringify(settings) + ');' +
+      'return {' +
+      '  closeDisabled: box.querySelector("button[aria-label=Close]").disabled,' +
+      '  resetDisabled: [...box.querySelectorAll("button")].find(b => b.textContent.trim() === "Reset Default").disabled,' +
+      '  rowInert: box.querySelector(".opt-row").hasAttribute("inert")' +
+      '};' +
+      '})()')
+    assert.deepEqual(locked, { closeDisabled: true, resetDisabled: true, rowInert: true })
+
+    releaseSave()
+    await browser.wait(text(settings) + '?.includes("Saved to server theme_options.")', 'save finished cleanly')
+  })
+
+  await t.test('P0-1: private secondary detail returning hidden node + history 401 never paints node or opens WS', async (t) => {
+    const primary = await mockSite(t, { assets, isPublic: false, hiddenNode: null, node: makeNode({ id: 'pri-1', name: 'Primary Private' }) })
+    const secondary = await mockSite(t, {
+      hostname: 'localhost',
+      isPublic: false,
+      hiddenNode: null,
+      route({ entry, json }) {
+        if (entry.path === '/api/server') {
+          json(200, { data: {
+            server: makeNode({ id: 'sec-hid', name: 'Secret Secondary', is_hidden: '1' }),
+            latestReportUpdates: [],
+            sysConfig: {}
+          } })
+          return true
+        }
+        if (entry.path === '/api/history/all') {
+          json(401, { error: 'Secondary unauthorized' })
+          return true
+        }
+        return false
+      }
+    })
+    await opened(
+      t,
+      browser,
+      primary,
+      { login: true, bases: [primary.origin, secondary.origin], hash: '#/server/sec-hid?base=' + encodeURIComponent(secondary.origin) },
+      secondary
+    )
+    await browser.wait('!!document.querySelector(".banner.error")', 'secondary 401 error surfaced')
+    assert.equal(await browser.run('document.body.textContent.includes("Secret Secondary")'), false,
+      'hidden secondary node must NOT be painted after history 401 revoked base access')
+    assert.equal(await browser.run('!!document.querySelector("h1")'), false)
+    assert.deepEqual(ws(secondary), [], 'no WS connection may be opened to revoked secondary')
   })
 })

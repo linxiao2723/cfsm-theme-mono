@@ -3,12 +3,11 @@ const DAY_MS = 24 * 60 * 60 * 1000
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/
 
 function reportTimestamp(server) {
-  return Math.max(
-    normalizeTimestamp(server?.report_timestamp),
-    normalizeTimestamp(server?.last_updated),
-    normalizeTimestamp(server?.updated_at),
-    normalizeTimestamp(server?.timestamp)
-  )
+  const lastUpdated = normalizeTimestamp(server?.last_updated)
+  if (lastUpdated > 0) return lastUpdated
+  const reportTs = normalizeTimestamp(server?.report_timestamp)
+  if (reportTs > 0) return reportTs
+  return normalizeTimestamp(server?.updated_at)
 }
 
 export function normalizeTimestamp(value) {
@@ -25,6 +24,29 @@ export function isServerOnline(server, now = Date.now()) {
 
 export function hasEverReported(server) {
   return reportTimestamp(server) > 0
+}
+
+export function getServerLastSeenTs(server) {
+  return reportTimestamp(server)
+}
+
+export function formatRelativeAgo(ts, now = Date.now(), lang = 'zh') {
+  const ms = normalizeTimestamp(ts)
+  if (!ms) return ''
+  const diffSec = Math.max(0, Math.floor((now - ms) / 1000))
+  const mins = Math.floor(diffSec / 60)
+  const hours = Math.floor(mins / 60)
+  const days = Math.floor(hours / 24)
+  if (lang === 'zh') {
+    if (days > 0) return `${days} 天前`
+    if (hours > 0) return `${hours} 小时前`
+    if (mins > 0) return `${mins} 分钟前`
+    return '刚刚'
+  }
+  if (days > 0) return `${days}d ago`
+  if (hours > 0) return `${hours}h ago`
+  if (mins > 0) return `${mins}m ago`
+  return 'just now'
 }
 
 export function toNum(val, fallback = 0) {

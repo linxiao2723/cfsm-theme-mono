@@ -1,13 +1,14 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { glassMode } from '../utils/glass.js'
-import { getMetaBackground, getMetaTitle, normalizeApiBase } from '../utils/config.js'
+import { getMetaBackground, getMetaTitle, getPrimaryApiBase, normalizeApiBase } from '../utils/config.js'
 import { saveThemeOptions } from '../utils/api.js'
+import { onSiteConfigUpdated } from '../utils/http.js'
 
 const LOCAL_THEME_KEY = 'cfsm_mono_appearance'
 const LOCAL_LANG_KEY = 'cfsm_mono_lang'
 const LOCAL_OPTS_KEY = 'cfsm_mono_theme_options'
 
-const BOOL_RUNTIME_KEYS = ['show_price', 'show_expire', 'show_tf', 'show_three_net_details']
+const BOOL_RUNTIME_KEYS = ['show_price', 'show_expire', 'show_tf']
 const NAME_RUNTIME_KEYS = [
   'custom_ct_name',
   'custom_cu_name',
@@ -18,6 +19,17 @@ const NAME_RUNTIME_KEYS = [
   'node_3_name',
   'node_4_name'
 ]
+
+const DEFAULT_LINE_NAMES = {
+  custom_ct_name: '电信',
+  custom_cu_name: '联通',
+  custom_cm_name: '移动',
+  custom_bd_name: 'BGP',
+  node_1_name: 'Node 1',
+  node_2_name: 'Node 2',
+  node_3_name: 'Node 3',
+  node_4_name: 'Node 4'
+}
 
 const DEFAULT_THEME_OPTIONS = {
   viewMode: 'grid',       // 'grid' | 'table'
@@ -48,14 +60,7 @@ export const sysConfig = reactive({
   show_expire: true,
   show_tf: true,
   custom_bg: '',
-  custom_ct_name: '电信',
-  custom_cu_name: '联通',
-  custom_cm_name: '移动',
-  custom_bd_name: 'BGP',
-  node_1_name: 'Node 1',
-  node_2_name: 'Node 2',
-  node_3_name: 'Node 3',
-  node_4_name: 'Node 4',
+  ...DEFAULT_LINE_NAMES,
   last_workers_version: null,
   last_agent_version: null,
   latency_window: { points: 20, hours: 2 },
@@ -114,6 +119,11 @@ function extractNormalizedRuntimeSysConfig(partial) {
     }
   }
 
+  // Strict boolean check: only boolean `true` enables three-net details.
+  if (Object.prototype.hasOwnProperty.call(partial, 'show_three_net_details')) {
+    out.show_three_net_details = partial.show_three_net_details === true
+  }
+
   for (const key of NAME_RUNTIME_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(partial, key)) continue
     const val = partial[key]
@@ -136,6 +146,24 @@ function extractNormalizedRuntimeSysConfig(partial) {
 
   return out
 }
+
+// Mirror secondary /api/config runtime fields (e.g. custom_ct_name, node_1_name,
+// show_three_net_details) into per-base reactive siteSysConfigs without leaking
+// across bases.
+onSiteConfigUpdated((base, config) => {
+  const key = normalizeSiteKey(base)
+  if (!key) return
+  const normalized = extractNormalizedRuntimeSysConfig(config)
+  if (Object.keys(normalized).length === 0) return
+  const prev = siteSysConfigs[key] || {}
+  siteSysConfigs[key] = {
+    ...prev,
+    ...normalized,
+    ...(normalized.latency_window
+      ? { latency_window: { ...(prev.latency_window || {}), ...normalized.latency_window } }
+      : {})
+  }
+})
 
 function hasUrlBackgroundImage(val) {
   if (typeof val !== 'string') return false
@@ -187,10 +215,46 @@ export function serializeThemeOptions(source = themeOptions) {
   }
 }
 
+let siteDefaultOptions = serializeThemeOptions(DEFAULT_THEME_OPTIONS)
+
+export function getSiteDefaultThemeOptions() {
+  return serializeThemeOptions(siteDefaultOptions)
+}
+
+export function computeThemeOptionsDiff(nextOpts, baseOpts = siteDefaultOptions) {
+  const next = serializeThemeOptions(nextOpts)
+  const base = serializeThemeOptions(baseOpts)
+  const diff = {}
+  for (const key of Object.keys(next)) {
+    if (next[key] !== base[key]) {
+      diff[key] = next[key]
+    }
+  }
+  return diff
+}
+
 function applyMergedThemeOptions(backendOpts = {}, localOpts = {}) {
-  Object.assign(themeOptions, DEFAULT_THEME_OPTIONS, backendOpts, localOpts)
+  const base = { ...DEFAULT_THEME_OPTIONS, ...backendOpts }
+  base.glassMode = glassMode(backendOpts)
+  base.liquidGlass = base.glassMode !== 'off'
+  siteDefaultOptions = serializeThemeOptions(base)
+
+  Object.assign(themeOptions, siteDefaultOptions, localOpts)
   themeOptions.glassMode = glassMode(backendOpts, localOpts)
   themeOptions.liquidGlass = themeOptions.glassMode !== 'off'
+}
+
+export function applyThemePreview(draft) {
+  const plain = serializeThemeOptions(draft)
+  Object.assign(themeOptions, plain)
+  glassPreview.value = plain.glassMode
+}
+
+export function restoreThemeSnapshot(snapshot) {
+  if (snapshot && typeof snapshot === 'object') {
+    Object.assign(themeOptions, serializeThemeOptions(snapshot))
+  }
+  glassPreview.value = null
 }
 
 function resolvePreferredDark(pref) {
@@ -304,17 +368,45 @@ export function setSiteSysConfigs(byBaseMap) {
 
 export function getRuntimeSysConfig(apiBase) {
   const key = normalizeSiteKey(apiBase)
+  const primaryKey = normalizeSiteKey(getPrimaryApiBase())
   const siteCfg = key ? siteSysConfigs[key] : null
-  if (!siteCfg) {
-    return { ...sysConfig }
+
+  if (!key || key === primaryKey) {
+    const merged = siteCfg
+      ? {
+          ...sysConfig,
+          ...siteCfg,
+          latency_window: siteCfg.latency_window
+            ? { ...sysConfig.latency_window, ...siteCfg.latency_window }
+            : sysConfig.latency_window
+        }
+      : { ...sysConfig }
+    merged.show_three_net_details = merged.show_three_net_details === true
+    return merged
   }
-  return {
-    ...sysConfig,
-    ...siteCfg,
-    latency_window: siteCfg.latency_window
-      ? { ...sysConfig.latency_window, ...siteCfg.latency_window }
-      : sysConfig.latency_window
+
+  // Secondary sites are strictly isolated by full normalized apiBase:
+  // never inherit primary site's show_three_net_details or custom line names.
+  const secondaryBase = {
+    show_three_net_details: false,
+    show_price: true,
+    show_expire: true,
+    show_tf: true,
+    ...DEFAULT_LINE_NAMES,
+    latency_window: { points: 20, hours: 2 },
+    long_history_points: null
   }
+  const merged = siteCfg
+    ? {
+        ...secondaryBase,
+        ...siteCfg,
+        latency_window: siteCfg.latency_window
+          ? { ...secondaryBase.latency_window, ...siteCfg.latency_window }
+          : secondaryBase.latency_window
+      }
+    : secondaryBase
+  merged.show_three_net_details = merged.show_three_net_details === true
+  return merged
 }
 
 export function initThemeFromConfig(cfg) {
@@ -327,13 +419,14 @@ export function initThemeFromConfig(cfg) {
   }
   sysConfig.loaded = true
 
-  // Normalize boolean switches that may arrive as string values
   for (const key of BOOL_RUNTIME_KEYS) {
     const parsed = parseBoolFlag(sysConfig[key])
     if (parsed !== undefined) {
       sysConfig[key] = parsed
     }
   }
+  // Strict boolean check for show_three_net_details
+  sysConfig.show_three_net_details = sysConfig.show_three_net_details === true
 
   // Site title: preserve Workers-injected <title> when cfg.site_title and meta site-title are empty
   const configuredTitle = String(cfg?.site_title || '').trim() || getMetaTitle()
@@ -381,13 +474,35 @@ export async function updateThemeOptions(patch, syncToBackend = false) {
   themeOptions.glassMode = mode
   const plain = serializeThemeOptions(themeOptions)
   themeOptions.liquidGlass = plain.liquidGlass
-  try { localStorage.setItem(LOCAL_OPTS_KEY, JSON.stringify(plain)) } catch {}
   if (syncToBackend && sysConfig.authorization) {
-    const res = await saveThemeOptions(plain, sysConfig)
-    const savedOpts = res?.data?.theme_options || res?.theme_options
-    sysConfig.theme_options = (savedOpts && typeof savedOpts === 'object' && !Array.isArray(savedOpts))
-      ? { ...savedOpts }
-      : { ...plain }
+    try {
+      const res = await saveThemeOptions(plain, sysConfig)
+      const savedOpts = res?.data?.theme_options || res?.theme_options
+      const normalizedServer = (savedOpts && typeof savedOpts === 'object' && !Array.isArray(savedOpts))
+        ? { ...savedOpts }
+        : { ...plain }
+      sysConfig.theme_options = normalizedServer
+      siteDefaultOptions = serializeThemeOptions({
+        ...DEFAULT_THEME_OPTIONS,
+        ...normalizedServer,
+        glassMode: glassMode(normalizedServer)
+      })
+      // Server defaults now hold the admin's saved settings: clear local visitor overrides.
+      try { localStorage.removeItem(LOCAL_OPTS_KEY) } catch {}
+    } catch (err) {
+      if (err?.status === 401) {
+        sysConfig.authorization = false
+      }
+      throw err
+    }
+  } else {
+    // Store ONLY sparse diff against site defaults so future admin updates
+    // to untouched keys are never shadowed by stale local snapshots.
+    const diff = computeThemeOptionsDiff(plain, siteDefaultOptions)
+    try {
+      if (Object.keys(diff).length === 0) localStorage.removeItem(LOCAL_OPTS_KEY)
+      else localStorage.setItem(LOCAL_OPTS_KEY, JSON.stringify(diff))
+    } catch {}
   }
   return plain
 }
